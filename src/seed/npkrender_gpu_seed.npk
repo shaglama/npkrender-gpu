@@ -1,0 +1,174 @@
+// Phase-0 Executable Seed & NIKOS Formal Soundness Harness for npkrender-gpu (shaglama/npkrender-gpu).
+mod:npkrender_gpu_seed;
+
+pub fixed int64:GPU_DEPTH_MAX          = 16777215i64; // 2^24 - 1: exact both in D32_SFLOAT and in X8_D24_UNORM_PACK32
+pub fixed int64:GPU_MAX_TARGET_PX      = 16384i64;
+pub fixed int64:GPU_BLEND_SRC_OVER     = 1i64;        // premultiplied, encoded bytes, UNORM view
+pub fixed int64:GPU_BLEND_LINEAR_COV   = 2i64;        // one coverage value, linear light, SRGB view
+pub fixed int64:GPU_BLEND_DUAL_SRC_LCD = 3i64;        // three coverage values, linear light, SRGB view, dualSrcBlend
+pub fixed int64:GPU_BLEND_LCD_AS_GREY  = 4i64;        // LCD page without dualSrcBlend: the three values are averaged
+
+// 1. Depth of a primitive from its draw order. The depth buffer is cleared to 0 and compared GREATER_OR_EQUAL, so a primitive
+// drawn later (larger z) hides an earlier one wherever the opaque pass wrote it. `z + 1` keeps every primitive above the clear.
+pub func:gpu_depth24_from_z = int64(int64:z) pure never fails {
+    int64:zc = is (z < 0i64) : 0i64 : (is (z > 16777214i64) : 16777214i64 : z);
+    pass (zc + 1i64);
+};
+
+// 2. A scissor Vulkan accepts: non-negative offset, extent inside the target. An empty result means the batch is skipped.
+#[derive(Copy)]
+pub struct:ScissorPx = {
+    int64:x;
+    int64:y;
+    int64:w;
+    int64:h;
+};
+
+pub func:gpu_scissor_clamp = ScissorPx(int64:x0, int64:y0, int64:x1, int64:y1, int64:target_w, int64:target_h) pure never fails {
+    int64:tw = is (target_w < 0i64) : 0i64 : (is (target_w > 16384i64) : 16384i64 : target_w);
+    int64:th = is (target_h < 0i64) : 0i64 : (is (target_h > 16384i64) : 16384i64 : target_h);
+    int64:cx0 = is (x0 < 0i64) : 0i64 : (is (x0 > tw) : tw : x0);
+    int64:cy0 = is (y0 < 0i64) : 0i64 : (is (y0 > th) : th : y0);
+    int64:cx1 = is (x1 < cx0) : cx0 : (is (x1 > tw) : tw : x1);
+    int64:cy1 = is (y1 < cy0) : cy0 : (is (y1 > th) : th : y1);
+    pass ScissorPx{ x: cx0, y: cy0, w: cx1 - cx0, h: cy1 - cy0 };
+};
+
+// 3. Page uploads go through the driver's staging partition. One larger than the partition is split into bands of whole rows.
+// `0` rows means a single row does not fit and the upload is refused.
+pub func:gpu_upload_band_rows = int64(int64:width_px, int64:bytes_per_px, int64:staging_bytes) pure never fails {
+    int64:w = is (width_px < 1i64) : 1i64 : (is (width_px > 16384i64) : 16384i64 : width_px);
+    int64:bpp = is (bytes_per_px < 1i64) : 1i64 : (is (bytes_per_px > 8i64) : 8i64 : bytes_per_px);
+    int64:st = is (staging_bytes < 0i64) : 0i64 : (is (staging_bytes > 1073741824i64) : 1073741824i64 : staging_bytes);
+    int64:row = w * bpp;
+    pass (st / row);
+};
+
+pub func:gpu_upload_band_count = int64(int64:height_px, int64:rows_per_band) pure never fails {
+    if (rows_per_band <= 0i64) { pass 0i64; }
+    int64:h = is (height_px < 0i64) : 0i64 : (is (height_px > 16384i64) : 16384i64 : height_px);
+    int64:rows = is (rows_per_band > 16384i64) : 16384i64 : rows_per_band;
+    pass ((h + rows - 1i64) / rows);
+};
+
+// 4. Which blend state a glyph batch uses. Text coverage is blended in linear light on every path.
+pub func:gpu_select_text_blend = int64(bool:is_lcd_page, bool:caps_dual_src_blend) pure never fails {
+    if (!is_lcd_page) { pass 2i64; }
+    if (caps_dual_src_blend) { pass 3i64; }
+    pass 4i64;
+};
+
+// 5. The pipelines are a closed set, each named by one key: kind (1..15), blend (1..7), target format (0..3), depth attachment.
+// `0` is never a valid key, so a zeroed record cannot name a pipeline.
+pub func:gpu_pack_pipeline_key = uint32(int64:kind, int64:blend, int64:target_fmt, bool:has_depth) pure never fails {
+    if ((kind < 1i64) || (kind > 15i64)) { pass 0u32; }
+    if ((blend < 1i64) || (blend > 7i64)) { pass 0u32; }
+    if ((target_fmt < 0i64) || (target_fmt > 3i64)) { pass 0u32; }
+    int64:d = is (has_depth) : 1i64 : 0i64;
+    int64:key = (kind << 6i64) | (blend << 3i64) | (target_fmt << 1i64) | d;
+    pass (key =>! uint32);
+};
+
+// 6. A page, image or buffer slot is reused only when the GPU has finished every frame that could still read it.
+pub func:gpu_slot_can_recycle = bool(int64:completed_timeline, int64:retire_timeline) pure never fails {
+    pass (completed_timeline >= retire_timeline);
+};
+
+// 7. Whether a frame may keep the target's old pixels: only when the image holds an earlier frame (age >= 1) and the repaint
+// rectangle is smaller than the target. Otherwise the whole target is cleared and drawn.
+pub func:gpu_frame_keeps_old_pixels = bool(int64:age, int64:repaint_w, int64:repaint_h, int64:target_w, int64:target_h) pure never fails {
+    if (age < 1i64) { pass false; }
+    if ((target_w <= 0i64) || (target_h <= 0i64)) { pass false; }
+    if ((repaint_w >= target_w) && (repaint_h >= target_h)) { pass false; }
+    pass true;
+};
+
+// 8. Slug quadratic root-eligibility bitcode (`0x2E74`), as in the public reference shader. The fragment shader of
+// `shaders_slug.npk` computes this; `npkrender-gui`'s glyph seed carries a copy for its packer tests, and this one is the contract.
+pub func:slug_calc_root_code = uint32(int64:y1, int64:y2, int64:y3) pure never fails {
+    uint32:b1 = is (y1 < 0i64) : 1u32 : 0u32;
+    uint32:b2 = is (y2 < 0i64) : 2u32 : 0u32;
+    uint32:b3 = is (y3 < 0i64) : 4u32 : 0u32;
+    uint32:shift = b1 | b2 | b3;
+    pass ((11892u32 >> shift) & 257u32); // 0x2E74 = 11892, 0x0101 = 257
+};
+
+pub func:nikos_proof_harness = int32() never fails {
+    // 1. Draw order 0 sits above the clear value; order is preserved; the top of the range saturates instead of wrapping
+    if ((raw gpu_depth24_from_z(0i64)) != 1i64) { pass 1i32; }
+    if ((raw gpu_depth24_from_z(41i64)) >= (raw gpu_depth24_from_z(42i64))) { pass 2i32; }
+    if ((raw gpu_depth24_from_z(99999999i64)) != 16777215i64) { pass 3i32; }
+    if ((raw gpu_depth24_from_z(0i64 - 5i64)) != 1i64) { pass 4i32; }
+
+    // 2. A clip that hangs off the left and bottom of a 1920x1080 target is cut to it; one wholly outside is empty
+    ScissorPx:s0 = raw gpu_scissor_clamp(0i64 - 40i64, 1000i64, 300i64, 1200i64, 1920i64, 1080i64);
+    if ((s0.x != 0i64) || (s0.y != 1000i64) || (s0.w != 300i64) || (s0.h != 80i64)) { pass 5i32; }
+    ScissorPx:s1 = raw gpu_scissor_clamp(2000i64, 0i64, 2100i64, 50i64, 1920i64, 1080i64);
+    if ((s1.w != 0i64) || ((s1.x + s1.w) > 1920i64)) { pass 6i32; }
+    ScissorPx:s2 = raw gpu_scissor_clamp(500i64, 500i64, 100i64, 100i64, 1920i64, 1080i64);
+    if ((s2.w != 0i64) || (s2.h != 0i64)) { pass 7i32; }
+
+    // 3. A 4096x4096 Bgra8Premul page (64 MiB) through a 24 MiB staging partition: 1536 rows per band, 3 bands.
+    //    A 2048x2048 page (16 MiB) goes in one. A partition smaller than one row refuses the upload.
+    int64:rows_4k = raw gpu_upload_band_rows(4096i64, 4i64, 25165824i64);
+    if (rows_4k != 1536i64) { pass 8i32; }
+    if ((raw gpu_upload_band_count(4096i64, rows_4k)) != 3i64) { pass 9i32; }
+    int64:rows_2k = raw gpu_upload_band_rows(2048i64, 4i64, 25165824i64);
+    if ((raw gpu_upload_band_count(2048i64, rows_2k)) != 1i64) { pass 10i32; }
+    if ((raw gpu_upload_band_count(2048i64, raw gpu_upload_band_rows(2048i64, 4i64, 4096i64))) != 0i64) { pass 11i32; }
+
+    // 4. Grey coverage never needs dual-source blending; an LCD page uses it when the device has it and is averaged otherwise
+    if ((raw gpu_select_text_blend(false, false)) != 2i64) { pass 12i32; }
+    if ((raw gpu_select_text_blend(true, true)) != 3i64) { pass 13i32; }
+    if ((raw gpu_select_text_blend(true, false)) != 4i64) { pass 14i32; }
+
+    // 5. Keys are distinct per state and never zero; an out-of-range field gives the invalid key
+    uint32:k_a = raw gpu_pack_pipeline_key(2i64, 1i64, 0i64, true);
+    uint32:k_b = raw gpu_pack_pipeline_key(2i64, 1i64, 1i64, true);
+    uint32:k_c = raw gpu_pack_pipeline_key(2i64, 1i64, 0i64, false);
+    if ((k_a == 0u32) || (k_a == k_b) || (k_a == k_c) || (k_b == k_c)) { pass 15i32; }
+    if ((raw gpu_pack_pipeline_key(0i64, 1i64, 0i64, true)) != 0u32) { pass 16i32; }
+    if ((raw gpu_pack_pipeline_key(16i64, 1i64, 0i64, true)) != 0u32) { pass 17i32; }
+
+    // 6. A slot retired at timeline value 120 is not reusable at 119 and is at 120
+    if (raw gpu_slot_can_recycle(119i64, 120i64)) { pass 18i32; }
+    if (!(raw gpu_slot_can_recycle(120i64, 120i64))) { pass 19i32; }
+
+    // 7. A new image (age 0) is drawn whole; an aged image with a small repaint rectangle keeps its pixels
+    if (raw gpu_frame_keeps_old_pixels(0i64, 16i64, 16i64, 1920i64, 1080i64)) { pass 20i32; }
+    if (!(raw gpu_frame_keeps_old_pixels(2i64, 16i64, 16i64, 1920i64, 1080i64))) { pass 21i32; }
+    if (raw gpu_frame_keeps_old_pixels(1i64, 1920i64, 1080i64, 1920i64, 1080i64)) { pass 22i32; }
+
+    // 8. Slug root code when the curve crosses y = 0 upward (y1 = -10, y2 = 0, y3 = +10): shift 1, (0x2E74 >> 1) & 0x0101 = 0x0100
+    if ((raw slug_calc_root_code(0i64 - 10i64, 0i64, 10i64)) != 256u32) { pass 23i32; }
+    if ((raw slug_calc_root_code(10i64, 10i64, 10i64)) != 0u32) { pass 24i32; }
+
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len < 0i64) { exit 2i32; }
+    exit (raw nikos_proof_harness());
+};
+
+// Exit codes: nitpick-libs/PLAYBOOK.md section 3 (DriverLeak = 103 is this stack's own; the PLAYBOOK assigns none).
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};
