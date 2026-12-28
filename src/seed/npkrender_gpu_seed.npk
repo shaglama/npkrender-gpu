@@ -84,7 +84,7 @@ pub func:gpu_frame_keeps_old_pixels = bool(int64:age, int64:repaint_w, int64:rep
 };
 
 // 8. Slug quadratic root-eligibility bitcode (`0x2E74`), as in the public reference shader. The fragment shader of
-// `shaders_slug.npk` computes this; `npkrender-gui`'s glyph seed carries a copy for its packer tests, and this one is the contract.
+// `shaders_slug.npk` computes this; `npkrender-scene`'s glyph seed carries a copy for its packer tests, and this one is the contract.
 pub func:slug_calc_root_code = uint32(int64:y1, int64:y2, int64:y3) pure never fails {
     uint32:b1 = is (y1 < 0i64) : 1u32 : 0u32;
     uint32:b2 = is (y2 < 0i64) : 2u32 : 0u32;
