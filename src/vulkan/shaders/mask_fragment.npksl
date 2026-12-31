@@ -1,0 +1,14 @@
+import base::{draw, pixel, clip_cover};
+@group(2) @binding(2) var layer: texture_2d<f32>;
+
+// How much goes away of what a layer has already. What is kept is the alpha of another layer, or, when `how` is 1, its luminance; and nothing outside of `b`.
+@fragment
+fn main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+    let p = pixel(position);
+    var kept = 0.0;
+    if p.x > draw.b.x && p.y > draw.b.y && p.x < draw.b.z && p.y < draw.b.w {
+        let v = textureLoad(layer, vec2<i32>(floor(p - draw.a.xy)), 0);
+        kept = select(v.a, dot(v.rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), draw.how == 1u) * draw.opacity * clip_cover(p);
+    }
+    return vec4<f32>(0.0, 0.0, 0.0, 1.0 - kept);
+}

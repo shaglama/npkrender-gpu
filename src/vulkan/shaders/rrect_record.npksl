@@ -1,0 +1,4 @@
+import paint::{Matrix};
+struct RRect { box: vec4<i32>, radii: vec4<i32>, border: vec4<i32>, fill: u32, border_color: u32, z: u32, bits: u32, ramp: u32, matrix: Matrix, focal: vec2<f32>, };
+struct RRects { list: array<RRect>, };
+@group(2) @binding(0) var<storage, read> records: RRects;

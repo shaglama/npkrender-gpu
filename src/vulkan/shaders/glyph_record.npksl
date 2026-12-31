@@ -1,0 +1,22 @@
+struct Glyph { at: vec2<i32>, texel: u32, size: u32, color: u32, z: u32, slot: u32, };
+struct Glyphs { list: array<Glyph>, };
+@group(2) @binding(0) var<storage, read> records: Glyphs;
+@group(2) @binding(2) var page: texture_2d<f32>;
+
+fn in_two(word: u32) -> vec2<i32> { return vec2<i32>(i32(word & 65535u), i32(word >> 16u)); }
+
+// A texel of a part of the page, and nothing outside of the part.
+fn texel_at(i: vec2<i32>, first: vec2<i32>, size: vec2<i32>) -> vec4<f32> {
+    if i.x < 0 || i.y < 0 || i.x >= size.x || i.y >= size.y { return vec4<f32>(0.0); }
+    return textureLoad(page, first + i, 0);
+}
+// Pixel by pixel; but what a slot turns, stretches or moves by a part of a pixel is taken from between four texels.
+fn page_at(p: vec2<f32>, first: vec2<i32>, size: vec2<i32>, whole: bool) -> vec4<f32> {
+    if whole { return texel_at(vec2<i32>(floor(p)), first, size); }
+    let q = p - 0.5;
+    let i = vec2<i32>(floor(q));
+    let f = fract(q);
+    let upper = mix(texel_at(i, first, size), texel_at(i + vec2<i32>(1, 0), first, size), f.x);
+    let lower = mix(texel_at(i + vec2<i32>(0, 1), first, size), texel_at(i + vec2<i32>(1, 1), first, size), f.x);
+    return mix(upper, lower, f.y);
+}

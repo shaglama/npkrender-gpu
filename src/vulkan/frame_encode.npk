@@ -1,0 +1,476 @@
+mod:frame_encode;
+
+// From the steps of a plan to passes and commands for the device: one draw for each batch. Nothing is made here but the images that live for one frame, which npkvulkan keeps for the next ones.
+use "../../../npkvulkan/src/api/npkvulkan_api.npk".*;
+use "../contracts/gpu_types.npk".*;
+use "../contracts/gpu_records.npk".*;
+use "../plan/blur_plan.npk".*;
+use "../plan/frame_plan.npk".*;
+use "../plan/frame_validate.npk".*;
+use "./pages.npk".*;
+use "./pipelines.npk".*;
+use "./targets.npk".*;
+
+// --- What a draw needs besides its records: base.npksl has the same 32 numbers
+
+pub fixed int64:DRAW_SIZE = 0i64;           // of the image
+pub fixed int64:DRAW_ORIGIN = 2i64;
+pub fixed int64:DRAW_CLIP = 4i64;           // box, radii
+pub fixed int64:DRAW_FLAGS = 12i64;
+pub fixed int64:DRAW_DEPTH = 13i64;
+pub fixed int64:DRAW_OPACITY = 14i64;
+pub fixed int64:DRAW_HOW = 15i64;
+pub fixed int64:DRAW_QUAD = 16i64;
+pub fixed int64:DRAW_A = 20i64;
+pub fixed int64:DRAW_B = 24i64;
+pub fixed int64:DRAW_C = 28i64;
+fixed uint32:FLAG_CLIPPED = 1u32;
+fixed uint32:FLAG_LINEAR = 2u32;
+fixed uint32:FLAG_THREE = 4u32;
+fixed uint32:FLAG_PARTS = 8u32;
+
+func:whole = uint32(int64:v) pure never fails { pass (raw f32_bits(v, 0i64)); };
+func:sixty_fourth = uint32(int64:v) pure never fails { pass (raw f32_bits(raw clamp_coord(v), 6i64)); };
+
+// An image that is drawn into, and the pixel of the target that is its first one.
+#[derive(Copy)]
+struct:Canvas = { int64:image; int64:depth; int64:width; int64:height; int64:x; int64:y; };
+fixed Canvas:NO_CANVAS = Canvas{ image: 0i64, depth: 0i64, width: 0i64, height: 0i64, x: 0i64, y: 0i64 };
+
+// Where the records of the frame are: slots, and then a kind for each list.
+struct:Placed = { Staged[8]:list; };
+fixed int64:OF_SLOTS = 0i64;
+
+// What is set just now, so that nothing is said twice.
+struct:Pen = {
+    int64:pipeline; int64:needs;
+    int64:records; int64:a; int64:b;
+    uint32[32]:numbers; bool:pushed;
+    RectPx:clip; bool:has_view;
+    Canvas:canvas;
+};
+func:new_pen = Pen(Canvas:canvas) never fails {
+    pass Pen{ pipeline: 0i64, needs: -1i64, records: -1i64, a: 0i64, b: 0i64, numbers: [], pushed: false, clip: NO_PIXELS, has_view: false, canvas: canvas };
+};
+
+pub struct:FrameWork = { List<Canvas>:canvases; Placed:records; };
+pub func:frame_work = FrameWork() never fails { pass FrameWork{ canvases: raw list_init::<Canvas>(8i64), records: Placed{ list: [] } }; };
+
+// --- Commands
+
+func:round64 = int64(int64:v) pure never fails { pass ((v + 63i64) & ~63i64); };
+
+func:push_words = NIL(VulkanContext->:c, fixed uint32[]:w) never fails {
+    uint8[128]:b = [];
+    int64:n = is (w.len > 32i64) : 32i64 : w.len;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        uint32:v = w[i];
+        uint8[]:o = b[(4i64 * i)...((4i64 * i) + 4i64)];
+        o[0i64] = (v & 255u32) =>! uint8;
+        o[1i64] = ((v >> 8u32) & 255u32) =>! uint8;
+        o[2i64] = ((v >> 16u32) & 255u32) =>! uint8;
+        o[3i64] = (v >> 24u32) =>! uint8;
+        i = i + 1i64;
+    }
+    drop cmd_push_constants(@c.graph.commands, 0i64, b[0i64...(4i64 * n)]);
+    pass NIL;
+};
+
+func:on_canvas = uint32[32](Canvas:v) never fails {
+    uint32[32]:n = [];
+    n[DRAW_SIZE] = raw whole(v.width);
+    n[DRAW_SIZE + 1i64] = raw whole(v.height);
+    n[DRAW_ORIGIN] = raw whole(v.x);
+    n[DRAW_ORIGIN + 1i64] = raw whole(v.y);
+    n[DRAW_OPACITY] = F32_ONE;
+    pass n;
+};
+func:put_rect = NIL(uint32[]:n, RectPx:r) never fails {
+    n[0i64] = raw whole(r.x0);
+    n[1i64] = raw whole(r.y0);
+    n[2i64] = raw whole(r.x1);
+    n[3i64] = raw whole(r.y1);
+    pass NIL;
+};
+func:clip_of = NIL(uint32[]:n, GpuBatch:b) never fails {
+    if (!b.clipped) { pass NIL; }
+    n[DRAW_FLAGS] = n[DRAW_FLAGS] | FLAG_CLIPPED;
+    int64:x0 = raw clamp_coord(b.clip.x0);
+    int64:y0 = raw clamp_coord(b.clip.y0);
+    int64:x1 = raw clamp_coord(b.clip.x1);
+    int64:y1 = raw clamp_coord(b.clip.y1);
+    if (x1 < x0) { x1 = x0; }
+    if (y1 < y0) { y1 = y0; }
+    // Corners are no larger than half of the shorter side
+    int64:most = (is (x1 - x0 < y1 - y0) : x1 - x0 : y1 - y0) >> 1i64;
+    int64[8]:v = [x0, y0, x1, y1, b.clip_radii.top_left, b.clip_radii.top_right, b.clip_radii.bottom_right, b.clip_radii.bottom_left];
+    int64:i = 0i64;
+    while (i < 8i64) decreases (8i64 - i) {
+        int64:w = v[i];
+        if (i >= 4i64) { w = is (w < 0i64) : 0i64 : (is (w > most) : most : w); }
+        n[DRAW_CLIP + i] = raw f32_bits(w, 6i64);
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+// Everything that the next draw needs, if it isn't set already. `records`: which list, or -1. `a` and `b`: images.
+func:prepare = NIL(VulkanContext->:c, Pen->:p, FrameWork->:w, int64:pipeline, int64:needs, int64:records, int64:a, int64:b, fixed uint32[]:numbers, RectPx:area) never fails {
+    CmdEncoder->:e = @c.graph.commands;
+    if (p.pipeline != pipeline) {
+        drop cmd_bind_pipeline(e, pipeline);
+        p.pipeline = pipeline;
+        if (p.needs != needs) { p.pushed = false; p.records = -1i64; p.a = 0i64; p.b = 0i64; }
+    }
+    if ((!p.has_view) || (area.x0 != p.clip.x0) || (area.y0 != p.clip.y0) || (area.x1 != p.clip.x1) || (area.y1 != p.clip.y1)) {
+        drop cmd_viewport(e, 0i64, 0i64, p.canvas.width, p.canvas.height, area.x0 - p.canvas.x, area.y0 - p.canvas.y, area.x1 - area.x0, area.y1 - area.y0);
+        p.clip = area;
+        p.has_view = true;
+    }
+    bool:other = (!p.pushed);
+    int64:i = 0i64;
+    while ((!other) && (i < 32i64)) decreases (32i64 - i) { other = (p.numbers[i] != numbers[i]); i = i + 1i64; }
+    if (other) {
+        drop push_words(c, numbers);
+        i = 0i64;
+        while (i < 32i64) decreases (32i64 - i) { p.numbers[i] = numbers[i]; i = i + 1i64; }
+        p.pushed = true;
+    }
+    if ((p.needs == needs) && (p.records == records) && (p.a == a) && (p.b == b)) { pass NIL; }
+    p.needs = needs;
+    p.records = records;
+    p.a = a;
+    p.b = b;
+    if (needs == 0i64) { pass NIL; }
+    PushedDescriptor[5]:d = [];
+    int64:n = 0i64;
+    if ((needs & NEEDS_RECORDS) != 0i64) {
+        Staged:s = w.records.list[records & 7i64];
+        d[n] = PushedDescriptor{ binding: 0i64, type: TYPE_STORAGE, thing: s.buffer_handle, offset: s.offset, bytes: s.bytes, sampler: 0i64 };
+        n = n + 1i64;
+    }
+    if ((needs & NEEDS_SLOTS) != 0i64) {
+        Staged:s = w.records.list[OF_SLOTS];
+        d[n] = PushedDescriptor{ binding: 1i64, type: TYPE_STORAGE, thing: s.buffer_handle, offset: s.offset, bytes: s.bytes, sampler: 0i64 };
+        n = n + 1i64;
+    }
+    if ((needs & NEEDS_A) != 0i64) {
+        d[n] = PushedDescriptor{ binding: 2i64, type: TYPE_SAMPLED_IMAGE, thing: a, offset: is ((needs == 31i64)) : 1i64 : 0i64, bytes: 0i64, sampler: 0i64 };
+        drop pass_samples(@c.graph, a, STAGE_FRAGMENT);
+        n = n + 1i64;
+    }
+    if ((needs & NEEDS_B) != 0i64) {
+        d[n] = PushedDescriptor{ binding: 3i64, type: TYPE_SAMPLED_IMAGE, thing: b, offset: is ((needs == 31i64)) : 2i64 : 0i64, bytes: 0i64, sampler: 0i64 };
+        drop pass_samples(@c.graph, b, STAGE_FRAGMENT);
+        n = n + 1i64;
+    }
+    if ((needs & NEEDS_SAMPLER) != 0i64) {
+        d[n] = PushedDescriptor{ binding: 4i64, type: TYPE_SAMPLER, thing: c.samplers[SAMPLER_LINEAR], offset: 0i64, bytes: 0i64, sampler: 0i64 };
+        n = n + 1i64;
+    }
+    drop graph_push_descriptors(@c.graph, d[0i64...n]);
+    pass NIL;
+};
+
+// --- Records
+
+// The words of a list, for the shaders of this frame. For an empty one a record's worth of nothing, because the device wants something there.
+async func:stage_words = Staged(VulkanContext->:c, uint32[]:words) {
+    if (words.len == 0i64) { uint8[128]:none = []; pass (relay (await vk_stage(c, none[0i64...128i64], 256i64))); }
+    pass (relay (await vk_stage(c, #wild_slice<uint8>((words.ptr) =>! wild uint8->, 4i64 * words.len), 256i64)));
+};
+fixed int64:OF_OPAQUES = 1i64;
+fixed int64:OF_RRECTS = 2i64;
+fixed int64:OF_SHADOWS = 3i64;
+fixed int64:OF_GLYPHS = 4i64;
+fixed int64:OF_SPRITES = 5i64;
+fixed int64:OF_PATHS = 6i64;
+fixed int64:OF_SLUGS = 7i64;
+async func:stage_records = NIL(VulkanContext->:c, GpuFrameDesc->:d, Placed->:p) {
+    int64:i = 0i64;
+    while (i < 8i64) decreases (8i64 - i) {
+        uint32[]:w = d.slots[0i64...d.slots.count];
+        pick (i) {
+            (1i64) { w = d.opaques[0i64...d.opaques.count]; }, (2i64) { w = d.rrects[0i64...d.rrects.count]; }, (3i64) { w = d.shadows[0i64...d.shadows.count]; }, (4i64) { w = d.glyphs[0i64...d.glyphs.count]; },
+            (5i64) { w = d.sprites[0i64...d.sprites.count]; }, (6i64) { w = d.paths[0i64...d.paths.count]; }, (7i64) { w = d.slugs[0i64...d.slugs.count]; }, (*) { }
+        }
+        Staged:s = relay (await stage_words(c, w));
+        p.list[i] = s;
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+func:made = int64(GpuPipelines->:p, GpuPipe:w) never fails { pass p.made[w =>! int64]; };
+
+func:draw_records = NIL(VulkanContext->:c, Pen->:p, FrameWork->:w, GpuPipelines->:l, GpuPages->:g, GpuBatch:b, RectPx:area, bool:dual_source) never fails {
+    uint32[32]:n = raw on_canvas(p.canvas);
+    drop clip_of(n[0i64...32i64], b);
+    GpuPipe:pipe = GpuPipe.Opaque;
+    int64:records = OF_OPAQUES;
+    int64:a = 0i64;
+    int64:t = 0i64;
+    pick (b.kind) {
+        (GpuBatchKind.RRect) { pipe = GpuPipe.RRect; records = OF_RRECTS; a = raw page_image(g, b.page_a); },
+        (GpuBatchKind.Shadow) { pipe = GpuPipe.Shadow; records = OF_SHADOWS; },
+        (GpuBatchKind.Glyph) {
+            GpuPageInfo:i = raw page_of(@g.tables, b.page_a);
+            bool:three = (i.format == GpuPageFormat.LcdBgra8);
+            pipe = raw glyph_pipe(b.linear, three, dual_source);
+            records = OF_GLYPHS;
+            a = raw page_image(g, b.page_a);
+            n[DRAW_FLAGS] = n[DRAW_FLAGS] | (is (b.linear) : FLAG_LINEAR : 0u32) | (is (three) : FLAG_THREE : 0u32);
+        },
+        (GpuBatchKind.Sprite) { pipe = GpuPipe.Sprite; records = OF_SPRITES; a = raw page_image(g, b.page_a); },
+        (GpuBatchKind.External) {
+            ExternalSource:s = raw external_source(g, b.external);
+            if (s.kind == ExternalKind.Nothing) { pass NIL; }
+            records = OF_SPRITES;
+            a = raw page_image(g, s.page);
+            n[DRAW_FLAGS] = n[DRAW_FLAGS] | FLAG_PARTS;
+            pipe = GpuPipe.Sprite;
+            if (s.kind == ExternalKind.Video) {
+                pipe = GpuPipe.Video;
+                t = a;
+                uint32[12]:rows = raw video_rows(g, s);
+                int64:i = 0i64;
+                while (i < 12i64) decreases (12i64 - i) { n[DRAW_A + i] = rows[i]; i = i + 1i64; }
+                GpuPageInfo:v = raw page_of(@g.tables, s.page);
+                n[DRAW_QUAD] = raw ycbcr_shift(s.color.center_x, v.width);
+                n[DRAW_QUAD + 1i64] = raw ycbcr_shift(s.color.center_y, v.height);
+            }
+        },
+        (GpuBatchKind.Path) { pipe = GpuPipe.Path; records = OF_PATHS; a = raw page_image(g, b.page_a); t = raw page_image(g, b.page_b); },
+        (GpuBatchKind.Slug) {
+            pipe = is (b.linear) : GpuPipe.SlugLight : GpuPipe.Slug;
+            records = OF_SLUGS;
+            a = raw page_image(g, b.page_a);
+            t = raw page_image(g, b.page_b);
+            n[DRAW_FLAGS] = n[DRAW_FLAGS] | (is (b.linear) : FLAG_LINEAR : 0u32);
+        },
+        (*) { }
+    }
+    drop prepare(c, p, w, raw made(l, pipe), raw pipe_needs(pipe), records, a, t, n[0i64...32i64], area);
+    drop cmd_draw(@c.graph.commands, 4i64, b.count, 0i64, b.first);
+    pass NIL;
+};
+
+// Widgets with a shader of their own: each has its viewport, and its parameters are a block of the frame.
+func:draw_customs = NIL(VulkanContext->:c, Pen->:p, GpuPipelines->:l, GpuFrameDesc->:d, GpuBatch:b, RectPx:area) {
+    int64:pipeline = raw custom_pipeline(l, b.custom);
+    CmdEncoder->:e = @c.graph.commands;
+    int64:i = b.first;
+    while (i < b.first + b.count) decreases (b.first + b.count - i) {
+        GpuCustom:r = d.customs[i];
+        i = i + 1i64;
+        RectPx:seen = raw common_pixels(r.box, area);
+        if (raw pixels_are_empty(seen)) { continue; }
+        drop cmd_bind_pipeline(e, pipeline);
+        drop cmd_viewport(e, r.box.x0 - p.canvas.x, r.box.y0 - p.canvas.y, r.box.x1 - r.box.x0, r.box.y1 - r.box.y0, seen.x0 - p.canvas.x, seen.y0 - p.canvas.y, seen.x1 - seen.x0, seen.y1 - seen.y0);
+        uint32[4]:n = [raw whole(r.box.x1 - r.box.x0), raw whole(r.box.y1 - r.box.y0), raw bits_of_ratio(r.time_us, 1000000i64), raw f32_bits(r.z + 1i64, 24i64)];
+        drop push_words(c, n[0i64...4i64]);
+        if (r.params_bytes > 0i64) {
+            int64:at = relay vk_frame_block(c, d.params[r.params_at...(r.params_at + r.params_bytes)]);
+            drop cmd_bind_frame(e, at);
+        }
+        drop cmd_draw(e, 4i64, 1i64, 0i64, 0i64);
+    }
+    // Nothing of what was set before is there any more
+    Pen:q = raw new_pen(p.canvas);
+    <-p = q;
+    pass NIL;
+};
+
+// --- Layers
+
+// An image for a rectangle of pixels or cells. Its sides are multiples of 64, so that a layer that grows a little can have the image that it had.
+func:canvas_for = Canvas(VulkanContext->:c, RectPx:r, int64:format, bool:with_depth) never fails {
+    int64:w = raw round64(r.x1 - r.x0);
+    int64:h = raw round64(r.y1 - r.y0);
+    int64:usage = IMAGE_COLOR | IMAGE_SAMPLED | IMAGE_COPY_FROM | IMAGE_COPY_TO;
+    int64:m = raw transient_image(@c.graph, TransientDesc{ format: format, second_format: is (with_depth) : FORMAT_B8G8R8A8_SRGB : 0i64, width: w, height: h, usage: usage });
+    int64:z = 0i64;
+    if (with_depth) { z = raw transient_image(@c.graph, TransientDesc{ format: FORMAT_D32_SFLOAT, second_format: 0i64, width: w, height: h, usage: IMAGE_DEPTH }); }
+    pass Canvas{ image: m, depth: z, width: w, height: h, x: r.x0, y: r.y0 };
+};
+
+func:clear_color = uint32[4](uint32:v) never fails {
+    pass [raw bits_of_ratio(((v >> 16u32) & 255u32) => int64, 255i64), raw bits_of_ratio(((v >> 8u32) & 255u32) => int64, 255i64), raw bits_of_ratio((v & 255u32) => int64, 255i64),
+          raw bits_of_ratio((v >> 24u32) => int64, 255i64)];
+};
+
+func:begin_pass_on = NIL(VulkanContext->:c, Canvas:v, RectPx:area, int64:color, int64:depth, uint32:clear, bool:covers) never fails {
+    ColorTarget[1]:t = [ColorTarget{ image: v.image, what: color, clear: raw clear_color(clear) }];
+    drop add_graphics_pass(@c.graph, area.x0 - v.x, area.y0 - v.y, area.x1 - area.x0, area.y1 - area.y0, t[0i64...1i64], DepthTarget{ image: v.depth, what: depth, clear: 0u32 }, covers);
+    pass NIL;
+};
+
+// A pass that fills an image of cells, or of what is on the way to them.
+func:cells_pass = Canvas(VulkanContext->:c, FrameWork->:w, GpuPipelines->:l, GpuPipe:pipe, RectPx:cells, Canvas:from, RectPx:known, int64:mirror_x, int64:mirror_y, int64:how, BlurPlan:b) never fails {
+    Canvas:v = raw canvas_for(c, cells, CELL_FORMAT, false);
+    ColorTarget[1]:t = [ColorTarget{ image: v.image, what: RENDER_ANYTHING, clear: [] }];
+    drop add_graphics_pass(@c.graph, 0i64, 0i64, cells.x1 - cells.x0, cells.y1 - cells.y0, t[0i64...1i64], NO_DEPTH, true);
+    Pen:p = raw new_pen(v);
+    uint32[32]:n = raw on_canvas(v);
+    drop put_rect(n[DRAW_QUAD...(DRAW_QUAD + 4i64)], cells);
+    drop put_rect(n[DRAW_A...(DRAW_A + 4i64)], RectPx{ x0: from.x, y0: from.y, x1: mirror_x, y1: mirror_y });
+    drop put_rect(n[DRAW_B...(DRAW_B + 4i64)], known);
+    n[DRAW_C] = raw whole(b.taps);
+    n[DRAW_C + 1i64] = is (b.variance > 0i64) : raw bits_of_ratio(2048i64, b.variance) : 0u32;
+    n[DRAW_HOW] = how =>! uint32;
+    drop prepare(c, @p, w, raw made(l, pipe), raw pipe_needs(pipe), -1i64, from.image, 0i64, n[0i64...32i64], cells);
+    drop cmd_draw(@c.graph.commands, 4i64, 1i64, 0i64, 0i64);
+    drop end_pass(@c.graph);
+    pass v;
+};
+
+// What is behind `area`, blurred: an image of cells. `under` is a copy of the pixels `known` that are there, which are all that the blur reaches.
+#[derive(Copy)]
+struct:Blurred = { Canvas:canvas; RectPx:cells; int64:cell; };
+func:blur_under = Blurred(VulkanContext->:c, FrameWork->:w, GpuPipelines->:l, int64:sigma, RectPx:area, Canvas:under, RectPx:known, int64:width, int64:height) never fails {
+    BlurPlan:b = raw blur_plan(sigma);
+    RectPx:cells = raw cells_for(area, b.cell);
+    RectPx:lying = RectPx{ x0: cells.x0, y0: cells.y0 - b.taps, x1: cells.x1, y1: cells.y1 + b.taps };
+    RectPx:all = RectPx{ x0: lying.x0 - b.taps, y0: lying.y0, x1: lying.x1 + b.taps, y1: lying.y1 };
+    Canvas:v = under;
+    RectPx:has = known;
+    int64:mirror_x = width;
+    int64:mirror_y = height;
+    if (b.cell == 16i64) {
+        RectPx:four = raw sources_of(all);
+        v = raw cells_pass(c, w, l, GpuPipe.Reduce, four, v, has, mirror_x, mirror_y, 0i64, b);
+        has = four;
+        mirror_x = 0i64;
+        mirror_y = 0i64;
+    }
+    if (b.cell > 1i64) {
+        v = raw cells_pass(c, w, l, GpuPipe.Reduce, all, v, has, mirror_x, mirror_y, 0i64, b);
+        has = all;
+        mirror_x = 0i64;
+        mirror_y = 0i64;
+    }
+    v = raw cells_pass(c, w, l, GpuPipe.Curve, lying, v, has, mirror_x, mirror_y, 0i64, b);
+    v = raw cells_pass(c, w, l, GpuPipe.Curve, cells, v, lying, 0i64, 0i64, 1i64, b);
+    pass Blurred{ canvas: v, cells: cells, cell: b.cell };
+};
+
+func:byte_part = uint32(int64:v) never fails { pass (raw bits_of_ratio(v, 255i64)); };
+
+// Everything that a layer or a mask is put with: a quad, and the numbers for it.
+func:draw_quad = NIL(VulkanContext->:c, Pen->:p, FrameWork->:w, GpuPipelines->:l, GpuPipe:pipe, uint32[]:n, RectPx:quad, int64:z, int64:records, int64:a, int64:b) never fails {
+    drop put_rect(n[DRAW_QUAD...(DRAW_QUAD + 4i64)], quad);
+    n[DRAW_DEPTH] = raw f32_bits(z + 1i64, 24i64);
+    drop prepare(c, p, w, raw made(l, pipe), raw pipe_needs(pipe), records, a, b, n, quad);
+    drop cmd_draw(@c.graph.commands, 4i64, 1i64, 0i64, 0i64);
+    pass NIL;
+};
+
+// All steps of a plan. `into` has what the target gives. Afterwards the passes of the frame are in c.graph.
+pub async func:encode_frame = NIL(VulkanContext->:c, GpuFrameDesc->:d, FramePlan->:plan, GpuPipelines->:l, GpuPages->:g, FrameWork->:w, DrawnInto:into) {
+    bool:dual_source = c.link.driver.caps.dual_src_blend;
+    relay (await stage_records(c, d, @w.records));
+    drop list_clear(@w.canvases);
+    int64:i = 0i64;
+    while (i < plan.layers.count) decreases (plan.layers.count - i) { drop list_push(@w.canvases, NO_CANVAS); i = i + 1i64; }
+    Pen:p = raw new_pen(NO_CANVAS);
+    Canvas:under = NO_CANVAS;
+    RectPx:under_has = NO_PIXELS;
+    Blurred:behind = Blurred{ canvas: NO_CANVAS, cells: NO_PIXELS, cell: 1i64 };
+    i = 0i64;
+    while (i < plan.steps.count) decreases (plan.steps.count - i) {
+        PlanStep:s = plan.steps[i];
+        i = i + 1i64;
+        pick (s.kind) {
+            (PlanStepKind.Begin) {
+                bool:root = (s.layer == 0i64);
+                if (s.first) {
+                    if (root) {
+                        int64:z = raw transient_image(@c.graph, TransientDesc{ format: FORMAT_D32_SFLOAT, second_format: 0i64, width: into.width, height: into.height, usage: IMAGE_DEPTH });
+                        w.canvases[0i64] = Canvas{ image: into.image, depth: z, width: into.width, height: into.height, x: 0i64, y: 0i64 };
+                    }
+                    else { w.canvases[s.layer] = raw canvas_for(c, plan.layers[s.layer].bounds, FORMAT_B8G8R8A8_UNORM, true); }
+                }
+                Canvas:v = w.canvases[s.layer];
+                uint32:clear = is (root) : d.clear_color : 0u32;
+                bool:covers = (!(root && plan.keeps));
+                int64:color = is (s.first) : RENDER_CLEAR : RENDER_LOAD;
+                if (s.first && s.second && (clear != 0u32)) {
+                    // A colour to clear with is no light: the first view of the image does that
+                    drop begin_pass_on(c, v, s.area, RENDER_CLEAR, RENDER_CLEAR, clear, covers);
+                    drop end_pass(@c.graph);
+                    color = RENDER_LOAD;
+                }
+                int64:depth = is (color == RENDER_CLEAR) : RENDER_CLEAR : RENDER_LOAD;
+                drop begin_pass_on(c, v, s.area, color | (is (s.second) : RENDER_SECOND : 0i64), depth | (is (s.last) : RENDER_FORGET : 0i64), clear, covers);
+                Pen:q = raw new_pen(v);
+                p = q;
+            },
+            (PlanStepKind.Close) { drop end_pass(@c.graph); },
+            (PlanStepKind.Copy) {
+                Canvas:from = w.canvases[s.layer];
+                under = raw canvas_for(c, s.area, FORMAT_B8G8R8A8_UNORM, false);
+                under_has = s.area;
+                drop add_transfer_pass(@c.graph);
+                drop pass_copies_from(@c.graph, from.image, 0i64);
+                drop pass_copies_to(@c.graph, under.image, 0i64, true);
+                drop graph_copy_image(@c.graph, from.image, s.area.x0 - from.x, s.area.y0 - from.y, under.image,
+                                      ImagePart{ level: 0i64, x: 0i64, y: 0i64, width: s.area.x1 - s.area.x0, height: s.area.y1 - s.area.y0 });
+                drop end_pass(@c.graph);
+            },
+            (PlanStepKind.Blur) { behind = raw blur_under(c, w, l, d.layers[d.batches[s.batch].child].sigma, s.area, under, under_has, into.width, into.height); },
+            (PlanStepKind.Backdrop) {
+                GpuBatch:b = d.batches[s.batch];
+                uint32[32]:n = raw on_canvas(p.canvas);
+                drop clip_of(n[0i64...32i64], b);
+                n[DRAW_OPACITY] = raw byte_part(d.layers[b.child].opacity);
+                drop put_rect(n[DRAW_A...(DRAW_A + 4i64)], RectPx{ x0: behind.canvas.x, y0: behind.canvas.y, x1: 0i64, y1: 0i64 });
+                drop put_rect(n[DRAW_B...(DRAW_B + 4i64)], behind.cells);
+                drop put_rect(n[DRAW_C...(DRAW_C + 4i64)], RectPx{ x0: behind.cell, y0: 0i64, x1: under.x, y1: under.y });
+                drop draw_quad(c, @p, w, l, GpuPipe.Backdrop, n[0i64...32i64], s.area, b.z, -1i64, behind.canvas.image, under.image);
+            },
+            (PlanStepKind.Tint) {
+                GpuBatch:b = d.batches[s.batch];
+                uint32[32]:n = raw on_canvas(p.canvas);
+                drop clip_of(n[0i64...32i64], b);
+                n[DRAW_OPACITY] = raw byte_part(d.layers[b.child].opacity);
+                n[DRAW_HOW] = d.layers[b.child].tint;
+                drop draw_quad(c, @p, w, l, GpuPipe.Tint, n[0i64...32i64], s.area, b.z, -1i64, 0i64, 0i64);
+            },
+            (PlanStepKind.Draw) {
+                GpuBatch:b = d.batches[s.batch];
+                if (b.kind == GpuBatchKind.Custom) { relay draw_customs(c, @p, l, d, b, s.area); }
+                else if ((b.kind == GpuBatchKind.Layer) || (b.kind == GpuBatchKind.LayerMask) || (b.kind == GpuBatchKind.PathMask)) {
+                    uint32[32]:n = raw on_canvas(p.canvas);
+                    drop clip_of(n[0i64...32i64], b);
+                    if (b.kind == GpuBatchKind.PathMask) {
+                        n[DRAW_HOW] = b.first =>! uint32;
+                        drop put_rect(n[DRAW_B...(DRAW_B + 4i64)], b.scissor);
+                        drop draw_quad(c, @p, w, l, GpuPipe.PathMask, n[0i64...32i64], s.area, 0i64, OF_PATHS, 0i64, raw page_image(g, b.page_b));
+                    }
+                    else {
+                        Canvas:child = w.canvases[b.child];
+                        GpuLayer:m = d.layers[b.child];
+                        n[DRAW_OPACITY] = raw byte_part(m.opacity);
+                        drop put_rect(n[DRAW_A...(DRAW_A + 4i64)], RectPx{ x0: child.x, y0: child.y, x1: under.x, y1: under.y });
+                        if (b.kind == GpuBatchKind.LayerMask) {
+                            // A layer of which nothing is drawn leaves nothing
+                            RectPx:kept = raw common_pixels(b.scissor, plan.layers[b.child].area);
+                            n[DRAW_HOW] = is (b.luminance) : 1u32 : 0u32;
+                            drop put_rect(n[DRAW_B...(DRAW_B + 4i64)], kept);
+                            drop draw_quad(c, @p, w, l, GpuPipe.Mask, n[0i64...32i64], s.area, 0i64, -1i64, is (child.image == 0i64) : (raw image_handle(g.nothing)) : child.image, 0i64);
+                        }
+                        else if (m.blend == GpuBlend.SrcOver) { drop draw_quad(c, @p, w, l, GpuPipe.Layer, n[0i64...32i64], s.area, b.z, -1i64, child.image, 0i64); }
+                        else {
+                            n[DRAW_HOW] = (m.blend =>! int64) =>! uint32;
+                            drop draw_quad(c, @p, w, l, GpuPipe.Blend, n[0i64...32i64], s.area, b.z, -1i64, child.image, under.image);
+                        }
+                    }
+                }
+                else { drop draw_records(c, @p, w, l, g, b, s.area, dual_source); }
+            }
+        }
+    }
+    drop copy_to_window(c, into);
+    pass NIL;
+};

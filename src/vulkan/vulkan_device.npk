@@ -1,0 +1,335 @@
+mod:vulkan_device;
+
+// The Vulkan device, whose driver runs in a process of its own (npkvulkan). Every error of that library becomes one of this one here; and once the device is lost, it is lost: nothing is tried again.
+use "../../../npkvulkan/src/api/npkvulkan_api.npk".*;
+use "../contracts/gpu_types.npk".*;
+use "../contracts/gpu_records.npk".*;
+use "../device/gpu_device.npk".*;
+use "../plan/frame_plan.npk".*;
+use "../plan/frame_validate.npk".*;
+use "./frame_encode.npk".*;
+use "./pages.npk".*;
+use "./pipelines.npk".*;
+use "./targets.npk".*;
+
+fixed int64:FRAME_WIDGETS = 256i64;             // with parameters, in one frame
+
+pub struct:VulkanDevice = {
+    VulkanContext:c;
+    GpuLimits:limits;
+    int64:turn;                     // that numbers of things begin with
+    bool:broken;                    // a frame has failed, though the driver still answers
+    bool:furnished;
+    GpuPages:pages;
+    GpuPipelines:pipelines;
+    GpuTargets:targets;
+    FrameWork:work;
+    int64:open;                     // the target whose frame has begun, or -1
+    DrawnInto:into;
+};
+fixed DrawnInto:NOWHERE = DrawnInto{ outcome: GpuOutcome.Skipped, image: 0i64, shown: 0i64, index: -1i64, age: 0i64, width: 0i64, height: 0i64 };
+
+// Lines NAME=value
+func:env_of = DriverEnv(string:lines) never fails {
+    DriverEnv:e = raw driver_env();
+    fixed uint8[]:t = string_bytes(lines);
+    if (t.len == 0i64) { drop env_of_this_program(@e); pass (move(e)); }
+    int64:from = 0i64;
+    while (from < t.len) decreases (t.len - from) {
+        int64:to = from;
+        while (to < t.len) decreases (t.len - to) { if (t[to] == 10u8) { break; } to = to + 1i64; }
+        int64:is_at = from;
+        while (is_at < to) decreases (to - is_at) { if (t[is_at] == 61u8) { break; } is_at = is_at + 1i64; }
+        if (is_at < to) { drop env_add(@e, t[from...is_at], t[(is_at + 1i64)...to]); }
+        from = to + 1i64;
+    }
+    pass (move(e));
+};
+
+func:begun_with = Error(Error:e) never fails {
+    pick (e) { (EVkUnsupported, EDriverSpawn, BadPath) { pass EGpuUnsupported; }, (*) { pass EGpuLost; } }
+};
+// Starts the driver, which finds a device. Afterwards next_step has to be called until it is ready.
+pub async func:open_vulkan = VulkanDevice(GpuInitDesc->:d) {
+    if (!(raw limits_are_good(d.limits))) { fail EGpuRefused; }
+    int64:seed = is (d.restart_seed < 1i64) : 1i64 : d.restart_seed;
+    VkInitDesc:v = raw init_desc(d.driver_path);
+    v.cache_dir = string_concat(d.cache_dir, "");
+    v.env = raw env_of(d.env);
+    v.display_dev = d.display_dev;
+    v.x11_visual = d.x11_visual;
+    v.gen_seed = seed;
+    v.deadlines = VkDeadlines{ handshake_ms: d.deadlines.start_ms, device_ms: d.deadlines.device_ms, pipeline_ms: d.deadlines.pipeline_ms, call_ms: d.deadlines.call_ms, gpu_wait_ms: d.deadlines.wait_ms };
+    v.frame_block = MOST_PARAMS;
+    v.frame_blocks = FRAME_WIDGETS;
+    Result<VulkanContext>:r = await vk_init(@v);
+    if (r.is_error) { Error:why = raw begun_with(r.err); fail why; }
+    VulkanContext:c = move(r) ?! EGpuLost;
+    pass VulkanDevice{ c: move(c), limits: d.limits, turn: seed, broken: false, furnished: false, pages: raw no_pages(), pipelines: raw no_pipelines(), targets: raw no_targets(), work: raw frame_work(), open: -1i64,
+                       into: NOWHERE };
+};
+
+func:is_gone = bool(VulkanDevice->:d) never fails { pass (d.broken || (raw vk_is_lost(@d.c))); };
+func:here = NIL(VulkanDevice->:d) { if (raw is_gone(d)) { fail EGpuLost; } pass NIL; };
+
+// What an error of a call outside of a frame means.
+func:mapped = Error(VulkanDevice->:d, Error:e) never fails {
+    if (raw is_gone(d)) { pass EGpuLost; }
+    pick (e) {
+        (EGpuRefused, EVkBadUse, EVkBadPipeline) { pass EGpuRefused; },
+        (EGpuOutOfMemory, EVkOutOfMemory) { pass EGpuOutOfMemory; },
+        (EGpuUnsupported, EVkUnsupported) { pass EGpuUnsupported; },
+        (*) { d.broken = true; pass EGpuLost; }
+    }
+};
+func:place_of = int64(VulkanDevice->:d, GpuTargetId:t) {
+    relay here(d);
+    int64:i = raw target_place(@d.targets, t);
+    if (i < 0i64) { fail EGpuRefused; }
+    pass i;
+};
+
+// The check of descriptions knows the pipelines of widgets by their numbers.
+func:know_customs = NIL(VulkanDevice->:d) never fails {
+    int64:i = 0i64;
+    while (i < d.pipelines.customs.count) decreases (d.pipelines.customs.count - i) {
+        GpuCustomInfo:o = raw custom_info(@d.pipelines, i);
+        if (i < d.pages.tables.customs.count) { d.pages.tables.customs[i] = o; } else { drop list_push(@d.pages.tables.customs, o); }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+func:turns_of = int64(fixed int64[]:ids) never fails {
+    int64:most = 0i64;
+    int64:i = 0i64;
+    while (i < ids.len) decreases (ids.len - i) { int64:t = raw turn_of(is (ids[i] < 0i64) : 0i64 - ids[i] : ids[i]); if (t > most) { most = t; } i = i + 1i64; }
+    pass most;
+};
+
+impl:VulkanDevice:GpuDevice = {
+    func:caps = GpuCaps(VulkanDevice->:self) never fails {
+        DeviceCaps->:v = @self.c.link.driver.caps;
+        GpuCaps:g = GpuCaps{ api: GpuApiKind.Vulkan, api_version: v.api_version, vendor: v.vendor, device: v.device, driver_version: v.driver_version, name: [], name_len: v.name_len, is_software: v.is_cpu_device,
+                             max_side: is (v.max_image_side > 16384i64) : 16384i64 : v.max_image_side, device_bytes: v.device_bytes, lcd_dual_source: v.dual_src_blend, can_present_x11: v.can_present_x11,
+                             can_export_dmabuf: v.can_export_dmabuf, same_device_as_display: v.same_device_as_display, implicit_sync: v.implicit_sync, present_is_copy: v.present_is_copy,
+                             measures_gpu: v.timestamp_bits > 0i64, validation: v.validation };
+        int64:i = 0i64;
+        while (i < 64i64) decreases (64i64 - i) { g.name[i] = v.name[i]; i = i + 1i64; }
+        pass g;
+    };
+    func:is_lost = bool(VulkanDevice->:self) never fails { pass (raw is_gone(self)); };
+    func:fault = GpuFaultKind(VulkanDevice->:self) never fails {
+        pick (self.c.link.driver.fault.kind) {
+            (VkFault.None) { pass (is (self.broken) : GpuFaultKind.Failed : GpuFaultKind.None); },
+            (VkFault.Crashed) { pass GpuFaultKind.Crashed; },
+            (VkFault.Hung) { pass GpuFaultKind.Hung; },
+            (VkFault.DeviceLost) { pass GpuFaultKind.DeviceLost; },
+            (VkFault.Nonsense) { pass GpuFaultKind.Nonsense; },
+            (VkFault.OutOfMemory, VkFault.Failed, VkFault.Refused) { pass GpuFaultKind.Failed; }
+        }
+    };
+    func:fault_words = string(VulkanDevice->:self) never fails {
+        buffer:t = buffer_new(MOST_REPORT_BYTES);
+        int64:n = raw fault_text(@self.c.link.driver.fault, t[0i64...t.len]);
+        fixed uint8[]:said = t[0i64...n];
+        pass string_concat(string_from_bytes(said.ptr, said.len), "");
+    };
+    func:next_seed = int64(VulkanDevice->:self) never fails {
+        int64:most = raw vk_next_seed(@self.c);
+        List<int64>:ids = raw list_init::<int64>(64i64);
+        int64:i = 0i64;
+        while (i < self.pages.tables.pages.count) decreases (self.pages.tables.pages.count - i) { drop list_push(@ids, self.pages.tables.pages[i].id); i = i + 1i64; }
+        i = 0i64;
+        while (i < self.pages.tables.externals.count) decreases (self.pages.tables.externals.count - i) { drop list_push(@ids, self.pages.tables.externals[i]); i = i + 1i64; }
+        i = 0i64;
+        while (i < self.pages.tables.customs.count) decreases (self.pages.tables.customs.count - i) { drop list_push(@ids, self.pages.tables.customs[i].id); i = i + 1i64; }
+        i = 0i64;
+        while (i < 16i64) decreases (16i64 - i) { drop list_push(@ids, self.targets.ids[i]); i = i + 1i64; }
+        int64:turn = (raw turns_of(ids[0i64...ids.count])) + 1i64;
+        if (turn > most) { most = turn; }
+        pass (is (most > self.turn) : most : self.turn + 1i64);
+    };
+    func:driver_process = int64(VulkanDevice->:self) never fails { pass (raw vk_driver_pid(@self.c)); };
+
+    async func:next_step = GpuProgress(VulkanDevice->:self) {
+        relay here(self);
+        int64:total = PIPES + 1i64;
+        if (self.pipelines.count >= PIPES) { pass GpuProgress{ ready: true, done: total, total: total, step_ns: 0i64 }; }
+        int64:began = mono_now();
+        if (!self.furnished) {
+            Result<NIL>:r = await furnish_pages(@self.c, @self.pages);
+            if (r.is_error) { self.broken = true; fail EGpuLost; }
+            self.furnished = true;
+            pass GpuProgress{ ready: false, done: 1i64, total: total, step_ns: (mono_now()) - began };
+        }
+        Result<bool>:r = await make_next_pipeline(@self.c, @self.pipelines);
+        if (r.is_error) { self.broken = true; fail EGpuLost; }
+        pass GpuProgress{ ready: r ?| false, done: self.pipelines.count + 1i64, total: total, step_ns: (mono_now()) - began };
+    };
+    async func:counters = GpuCounters(VulkanDevice->:self) {
+        relay here(self);
+        Result<VkCounters>:r = await vk_counters(@self.c);
+        if (r.is_error) { Error:why = raw mapped(self, r.err); fail why; }
+        VkCounters:n = r ?! EGpuLost;
+        pass GpuCounters{ errors: n.errors, warnings: n.warnings, pipelines: n.pipelines, sets: n.sets, memories: n.memories, things: n.things, calls: self.c.link.driver.calls };
+    };
+    async func:leave = NIL(VulkanDevice->:self) {
+        self.open = -1i64;
+        self.broken = true;
+        Result<NIL>:r = await vk_shutdown(@self.c);
+        if (r.is_error) { }
+        pass NIL;
+    };
+
+    async func:new_page = GpuPageId(VulkanDevice->:self, GpuPageFormat:format, int64:width, int64:height) {
+        relay here(self);
+        Result<GpuPageId>:r = await create_page(@self.c, @self.pages, format, width, height, self.limits.max_pages, self.turn);
+        if (r.is_error) { Error:why = raw mapped(self, r.err); fail why; }
+        pass (r ?! EGpuLost);
+    };
+    async func:fill_page = NIL(VulkanDevice->:self, GpuPageId:page, int64:x, int64:y, int64:width, int64:height, fixed uint8[]:bytes, int64:stride) {
+        relay here(self);
+        Result<NIL>:r = await write_page(@self.c, @self.pages, page, x, y, width, height, bytes, stride);
+        if (r.is_error) { Error:why = raw mapped(self, r.err); fail why; }
+        pass NIL;
+    };
+    async func:fill_plane = NIL(VulkanDevice->:self, GpuPageId:page, int64:plane, fixed uint8[]:bytes, int64:stride) {
+        relay here(self);
+        Result<NIL>:r = await write_plane(@self.c, @self.pages, page, plane, bytes, stride);
+        if (r.is_error) { Error:why = raw mapped(self, r.err); fail why; }
+        pass NIL;
+    };
+    func:drop_page = bool(VulkanDevice->:self, GpuPageId:page) never fails { pass (is (raw is_gone(self)) : false : raw destroy_page(@self.c, @self.pages, page)); };
+    func:new_external = GpuExternalId(VulkanDevice->:self) {
+        relay here(self);
+        pass (relay create_external(@self.pages, ID_SLOTS, self.turn));
+    };
+    func:show_external = bool(VulkanDevice->:self, GpuExternalId:id, GpuPageId:page, GpuVideoColor:color) never fails { pass (raw set_external(@self.pages, id, page, color)); };
+    func:drop_external = bool(VulkanDevice->:self, GpuExternalId:id) never fails { pass (raw destroy_external(@self.pages, id)); };
+    async func:new_custom = GpuCustomId(VulkanDevice->:self, fixed uint32[]:shader, int64:params_bytes) {
+        relay here(self);
+        if (self.open >= 0i64) { fail EGpuRefused; }            // nothing is compiled while a frame waits
+        Result<GpuCustomId>:r = await create_custom(@self.c, @self.pipelines, shader, params_bytes, self.limits.max_customs, self.turn);
+        if (r.is_error) { Error:why = raw mapped(self, r.err); fail why; }
+        drop know_customs(self);
+        pass (r ?! EGpuLost);
+    };
+    async func:other_custom = NIL(VulkanDevice->:self, GpuCustomId:id, fixed uint32[]:shader, int64:params_bytes) {
+        relay here(self);
+        if (self.open >= 0i64) { fail EGpuRefused; }
+        Result<NIL>:r = await replace_custom(@self.c, @self.pipelines, id, shader, params_bytes);
+        if (r.is_error) { Error:why = raw mapped(self, r.err); fail why; }
+        drop know_customs(self);
+        pass NIL;
+    };
+    func:drop_custom = bool(VulkanDevice->:self, GpuCustomId:id) never fails {
+        if (raw is_gone(self)) { pass false; }
+        bool:gone = raw destroy_custom(@self.c, @self.pipelines, id);
+        drop know_customs(self);
+        pass gone;
+    };
+
+    async func:new_window = GpuTargetId(VulkanDevice->:self, int64:window, int64:width, int64:height, bool:newest) {
+        relay here(self);
+        Result<GpuTargetId>:r = await target_for_window(@self.c, @self.targets, window, width, height, newest, self.limits.max_targets, self.turn);
+        if (r.is_error) { Error:why = raw mapped(self, r.err); fail why; }
+        pass (r ?! EGpuLost);
+    };
+    async func:new_shared = GpuTargetId(VulkanDevice->:self, GpuDmaBufConstraints->:takes, int64:width, int64:height) {
+        relay here(self);
+        Result<GpuTargetId>:r = await target_for_others(@self.c, @self.targets, takes, width, height, self.limits.max_targets, self.turn);
+        if (r.is_error) { Error:why = raw mapped(self, r.err); fail why; }
+        pass (r ?! EGpuLost);
+    };
+    async func:new_memory = GpuTargetId(VulkanDevice->:self, int64:width, int64:height) {
+        relay here(self);
+        Result<GpuTargetId>:r = await target_in_memory(@self.c, @self.targets, width, height, self.limits.max_targets, self.turn);
+        if (r.is_error) { Error:why = raw mapped(self, r.err); fail why; }
+        pass (r ?! EGpuLost);
+    };
+    func:other_size = NIL(VulkanDevice->:self, GpuTargetId:t, int64:width, int64:height) {
+        int64:i = relay place_of(self, t);
+        if (self.open == i) { fail EGpuRefused; }
+        Result<NIL>:r = resize_target(@self.c, @self.targets, i, width, height);
+        if (r.is_error) { Error:why = raw mapped(self, r.err); fail why; }
+        pass NIL;
+    };
+    async func:drop_target = NIL(VulkanDevice->:self, GpuTargetId:t) {
+        int64:i = relay place_of(self, t);
+        if (self.open == i) { drop vk_cancel_frame(@self.c); self.open = -1i64; }
+        Result<NIL>:r = await destroy_target(@self.c, @self.targets, i);
+        if (r.is_error) { Error:why = raw mapped(self, r.err); fail why; }
+        pass NIL;
+    };
+    func:shared_image = GpuDmaBufImage(VulkanDevice->:self, GpuTargetId:t, int64:image) {
+        int64:i = relay place_of(self, t);
+        Result<DmaBufImage>:r = vk_pool_image(@self.c, self.targets.list[i].surface, image);
+        if (r.is_error) { Error:why = raw mapped(self, r.err); fail why; }
+        DmaBufImage:m = move(r) ?! EGpuLost;
+        pass GpuDmaBufImage{ file: m.file, fourcc: m.fourcc, modifier: m.modifier, width: m.width, height: m.height, planes: m.plane_count,
+                             offset: [m.offset[0i64], m.offset[1i64], m.offset[2i64], m.offset[3i64]], pitch: [m.pitch[0i64], m.pitch[1i64], m.pitch[2i64], m.pitch[3i64]] };
+    };
+    func:is_shown = NIL(VulkanDevice->:self, GpuTargetId:t, int64:image) {
+        int64:i = relay place_of(self, t);
+        Result<NIL>:r = vk_pool_submitted(@self.c, self.targets.list[i].surface, image);
+        if (r.is_error) { Error:why = raw mapped(self, r.err); fail why; }
+        pass NIL;
+    };
+    func:is_free = NIL(VulkanDevice->:self, GpuTargetId:t, int64:image) {
+        int64:i = relay place_of(self, t);
+        Result<NIL>:r = vk_pool_released(@self.c, self.targets.list[i].surface, image);
+        if (r.is_error) { Error:why = raw mapped(self, r.err); fail why; }
+        pass NIL;
+    };
+    func:is_transparent = bool(VulkanDevice->:self, GpuTargetId:t) {
+        int64:i = relay place_of(self, t);
+        if (self.targets.list[i].kind != TargetKind.Window) { pass true; }
+        Result<SurfaceNature>:r = vk_surface_nature(@self.c, self.targets.list[i].surface);
+        if (r.is_error) { Error:why = raw mapped(self, r.err); fail why; }
+        SurfaceNature:n = r ?! EGpuLost;
+        pass n.transparent;
+    };
+
+    async func:begin = GpuTargetFrame(VulkanDevice->:self, GpuTargetId:t) {
+        int64:i = relay place_of(self, t);
+        if ((self.open >= 0i64) || (self.pipelines.count < PIPES)) { fail EGpuRefused; }
+        Result<DrawnInto>:r = await begin_target(@self.c, @self.targets, i);
+        if (r.is_error) { drop vk_cancel_frame(@self.c); Error:why = raw mapped(self, r.err); fail why; }
+        DrawnInto:d = r ?! EGpuLost;
+        if (d.outcome == GpuOutcome.Ready) { self.open = i; self.into = d; }
+        pass GpuTargetFrame{ outcome: d.outcome, age: d.age, width: d.width, height: d.height };
+    };
+    func:verdict = GpuVerdict(VulkanDevice->:self, GpuFrameDesc->:d, GpuLimits:limits) never fails { pass (raw validate_frame_desc(d, limits, @self.pages.tables)); };
+    async func:render = GpuFrameResult(VulkanDevice->:self, GpuFrameDesc->:d, FramePlan->:plan) {
+        relay here(self);
+        int64:i = self.open;
+        if (i < 0i64) { fail EGpuRefused; }
+        self.open = -1i64;
+        int64:began = mono_now();
+        int64:wire = self.c.link.driver.wire_ns;
+        Result<NIL>:e = await encode_frame(@self.c, d, plan, @self.pipelines, @self.pages, @self.work, self.into);
+        // Half a frame is none: there is nothing that could still be shown
+        if (e.is_error) { self.broken = true; fail EGpuLost; }
+        int64:passes = self.c.graph.passes.count;
+        Result<GpuOutcome>:r = await present_target(@self.c, @self.targets, i, plan.area);
+        if (r.is_error) { self.broken = true; fail EGpuLost; }
+        GpuFrameStats:s = NO_STATS;
+        s.wire_ns = self.c.link.driver.wire_ns - wire;
+        s.encode_ns = ((mono_now()) - began) - s.wire_ns;
+        s.draw_calls = plan.draws;
+        s.passes = passes;
+        s.record_bytes = raw frame_bytes(d);
+        s.layers = d.layers.count;
+        s.blurs = plan.blurs;
+        pass GpuFrameResult{ outcome: r ?| GpuOutcome.Skipped, image: self.into.index, drawn: plan.area, stats: s };
+    };
+    func:cancel = NIL(VulkanDevice->:self) never fails { if (self.open >= 0i64) { drop vk_cancel_frame(@self.c); self.open = -1i64; } pass NIL; };
+    async func:read_back = NIL(VulkanDevice->:self, GpuTargetId:t, uint8[]:out) {
+        int64:i = relay place_of(self, t);
+        if (self.open >= 0i64) { fail EGpuRefused; }
+        Result<NIL>:r = await read_target(@self.c, @self.targets, i, out);
+        if (r.is_error) { Error:why = raw mapped(self, r.err); fail why; }
+        pass NIL;
+    };
+};

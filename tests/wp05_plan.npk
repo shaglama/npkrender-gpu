@@ -1,0 +1,181 @@
+mod:wp05_plan;
+
+// Descriptions through the check and the planner, without a GPU. Cases come from tests/wp05_plan.py.
+use "../src/contracts/gpu_types.npk".*;
+use "../src/contracts/gpu_records.npk".*;
+use "../src/contracts/slug_blob.npk".*;
+use "../src/plan/blur_plan.npk".*;
+use "../src/plan/frame_validate.npk".*;
+use "../src/plan/frame_plan.npk".*;
+use "./batch.npk".*;
+use "./desc.npk".*;
+use "./veil.npk".*;
+use "./words.npk".*;
+
+func:page_format = GpuPageFormat(int64:k) pure never fails {
+    pick (k) {
+        (0i64) { pass GpuPageFormat.R8Unorm; }, (1i64) { pass GpuPageFormat.LcdBgra8; }, (2i64) { pass GpuPageFormat.Bgra8Premul; }, (3i64) { pass GpuPageFormat.SlugCurveRgba16i; },
+        (4i64) { pass GpuPageFormat.SlugBandRg16u; }, (5i64) { pass GpuPageFormat.Nv12; }, (*) { pass GpuPageFormat.P010; }
+    }
+};
+// The pages, external images and custom pipelines that there are, as numbers in front of a description.
+func:read_tables = NIL(fixed uint8[]:b, In->:i, GpuTables->:t) never fails {
+    drop list_clear(@t.pages);
+    drop list_clear(@t.externals);
+    drop list_clear(@t.customs);
+    int64:n = raw next(b, i);
+    while (n > 0i64) decreases n {
+        int64:id = raw next(b, i);
+        int64:format = raw next(b, i);
+        int64:width = raw next(b, i);
+        int64:height = raw next(b, i);
+        drop list_push(@t.pages, GpuPageInfo{ id: id, format: raw page_format(format), width: width, height: height });
+        n = n - 1i64;
+    }
+    n = raw next(b, i);
+    while (n > 0i64) decreases n { drop list_push(@t.externals, raw next(b, i)); n = n - 1i64; }
+    n = raw next(b, i);
+    while (n > 0i64) decreases n { int64:id = raw next(b, i); int64:bytes = raw next(b, i); drop list_push(@t.customs, GpuCustomInfo{ id: id, params_bytes: bytes }); n = n - 1i64; }
+    pass NIL;
+};
+
+func:put_rect = NIL(Out->:o, RectPx:r) never fails { drop put64(o, r.x0); drop put64(o, r.y0); drop put64(o, r.x1); drop put64(o, r.y1); pass NIL; };
+func:put_plan = NIL(Out->:o, FramePlan->:p) never fails {
+    drop put_rect(o, p.area);
+    drop put64(o, is (p.keeps) : 1i64 : 0i64);
+    drop put64(o, p.draws);
+    drop put64(o, p.scopes);
+    drop put64(o, p.steps.count);
+    int64:i = 0i64;
+    while (i < p.steps.count) decreases (p.steps.count - i) {
+        PlanStep:s = p.steps[i];
+        drop put64(o, s.kind =>! int64);
+        drop put64(o, s.layer);
+        drop put64(o, s.batch);
+        drop put_rect(o, s.area);
+        drop put64(o, (is (s.second) : 1i64 : 0i64) | (is (s.first) : 2i64 : 0i64) | (is (s.last) : 4i64 : 0i64));
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+func:put_list = NIL(Out->:o, fixed uint32[]:w) never fails {
+    drop put64(o, w.len);
+    int64:i = 0i64;
+    while (i < w.len) decreases (w.len - i) { drop put32(o, w[i] => int64); i = i + 1i64; }
+    pass NIL;
+};
+
+// 0: check it, and plan it if it is good. 1: the words of all of its records. 2: numbers in floating point. 3: the plan of a blur. 4: which roots of a curve count.
+func:run_case = NIL(int64:what, fixed uint8[]:b, int64[6]:n, GpuFrameDesc->:d, GpuTables->:t, FramePlan->:p, Out->:o) never fails {
+    o.n = 0i64;
+    if (what == 2i64) {
+        int64:at = 0i64;
+        while (at < b.len) decreases (b.len - at) { drop put32(o, (raw f32_bits(raw get64(b, at), n[0i64])) => int64); at = at + 8i64; }
+        drop answer(0i64, 0i64, 0i64, 0i64, o.bytes[0i64...o.n]);
+        pass NIL;
+    }
+    if (what == 3i64) {
+        BlurPlan:l = raw blur_plan(n[0i64]);
+        drop answer(l.cell, l.taps, l.variance, l.reach, b[0i64...0i64]);
+        pass NIL;
+    }
+    if (what == 4i64) { drop answer((raw slug_calc_root_code(n[0i64], n[1i64], n[2i64])) => int64, 0i64, 0i64, 0i64, b[0i64...0i64]); pass NIL; }
+    In:i = In{ at: 0i64 };
+    drop read_tables(b, @i, t);
+    drop read_desc(b, @i, d);
+    if (what == 1i64) {
+        drop put_list(o, d.slots[0i64...d.slots.count]);
+        drop put_list(o, d.opaques[0i64...d.opaques.count]);
+        drop put_list(o, d.rrects[0i64...d.rrects.count]);
+        drop put_list(o, d.shadows[0i64...d.shadows.count]);
+        drop put_list(o, d.glyphs[0i64...d.glyphs.count]);
+        drop put_list(o, d.sprites[0i64...d.sprites.count]);
+        drop put_list(o, d.paths[0i64...d.paths.count]);
+        drop put_list(o, d.slugs[0i64...d.slugs.count]);
+        drop answer(0i64, 0i64, 0i64, 0i64, o.bytes[0i64...o.n]);
+        pass NIL;
+    }
+    GpuLimits:l = DEFAULT_GPU_LIMITS;
+    l.max_frame_bytes = 1048576i64;
+    l.max_instances = 20000i64;
+    GpuVerdict:v = raw validate_frame_desc(d, l, t);
+    if (v.why == GpuRefusal.None) {
+        drop plan_frame(p, d, n[0i64], n[1i64], n[2i64], is (n[3i64] == 0i64) : GpuQuality.Full : GpuQuality.NoBlur);
+        drop put_plan(o, p);
+    }
+    drop answer(v.why =>! int64, v.index, raw frame_bytes(d), 0i64, o.bytes[0i64...o.n]);
+    pass NIL;
+};
+
+// --- What NIKOS and a run without arguments look at: records with any numbers in them
+
+pub func:prove_records = int32() never fails {
+    uint32[60]:w = [];
+    int64:i = 0i64;
+    while (i < 60i64) decreases (60i64 - i) { w[i] = (raw veil_any(i)) =>! uint32; i = i + 1i64; }
+    int64:k = raw veil_int(3i64, 0i64, 11i64);
+    int64:size = is (k == 1i64) : RRECT_WORDS : (is (k == 3i64) : GLYPH_WORDS : (is (k == 4i64) : SPRITE_WORDS : 16i64));
+    GpuVerdict:v = raw check_records(w[0i64...60i64], size, 5i64, raw veil_int(1i64, 0i64, 1024i64));
+    GpuPageInfo:one = GpuPageInfo{ id: 4096i64, format: GpuPageFormat.R8Unorm, width: raw veil_int(8i64, 0i64, 16384i64), height: raw veil_int(9i64, 0i64, 16384i64) };
+    v = raw check_batch(raw kind_number(k), w[0i64...60i64], size, raw veil_int(0i64, 0i64, 1000i64), raw veil_int(2i64, 0i64, 1000i64), one, one);
+    if ((v.why =>! int64) < 0i64) { pass 1i32; }
+    pass 0i32;
+};
+func:kind_number = GpuBatchKind(int64:k) pure never fails {
+    pick (k) {
+        (0i64) { pass GpuBatchKind.Opaque; }, (1i64) { pass GpuBatchKind.RRect; }, (2i64) { pass GpuBatchKind.Shadow; }, (3i64) { pass GpuBatchKind.Glyph; }, (4i64) { pass GpuBatchKind.Sprite; },
+        (5i64) { pass GpuBatchKind.External; }, (6i64) { pass GpuBatchKind.Path; }, (7i64) { pass GpuBatchKind.Slug; }, (8i64) { pass GpuBatchKind.Custom; }, (9i64) { pass GpuBatchKind.Layer; },
+        (10i64) { pass GpuBatchKind.LayerMask; }, (*) { pass GpuBatchKind.PathMask; }
+    }
+};
+
+pub func:prove_numbers = int32() never fails {
+    uint32:a = raw f32_bits(raw veil_any(5i64), raw veil_int(32i64, 0i64, 40i64));
+    BlurPlan:l = raw blur_plan(raw veil_any(700i64));
+    if ((l.taps < 0i64) || (l.taps > MOST_TAPS)) { pass 1i32; }
+    RectPx:r = raw cells_for(RectPx{ x0: raw veil_int(0i64, -300000i64, 300000i64), y0: 0i64, x1: 5i64, y1: raw veil_int(7i64, -300000i64, 300000i64) }, l.cell);
+    if (r.x0 > r.x1 + 700000i64) { pass 2i32; }
+    if ((a == 1u32) && (r.x0 == 77i64) && (r.y0 == 1i64)) { pass 3i32; }
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len < 3i64) {
+        if ((raw prove_records()) != 0i32) { exit 7i32; }
+        exit (raw prove_numbers());
+    }
+    int64:what = raw number(raw arg(argv, 1i64));
+    FileBytes:read = raw load_file(raw arg(argv, 2i64));
+    fixed uint8[]:file = read.bytes[0i64...read.bytes.len];
+    GpuFrameDesc:d = raw frame_desc();
+    GpuTables:t = raw no_tables();
+    FramePlan:p = raw frame_plan();
+    Out:o = raw out_make();
+    int64:at = 0i64;
+    while (at < file.len) unbounded {
+        Case:c = raw case_at(file, at);
+        drop run_case(what, file[c.from...c.to], c.n, @d, @t, @p, @o);
+        at = c.to;
+    }
+    exit 0i32;
+};
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

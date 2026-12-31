@@ -1,0 +1,115 @@
+// What all shaders of the renderer share: the numbers of a draw, slots, distances to rectangles with corners, and light. Points are pixels of the target, y goes down.
+
+// Behind a pipeline's set of pushed things there are 128 bytes of numbers. A quad without a record is `quad`; `a` to `c` are what else a shader needs.
+struct Draw {
+    size: vec2<f32>,            // of the image that is drawn into, in pixels
+    origin: vec2<f32>,          // the pixel of the target that is its first one
+    clip_box: vec4<f32>,        // of the rectangle that cuts what is drawn, if there is one
+    clip_radii: vec4<f32>,      // from the upper left corner clockwise
+    flags: u32,
+    depth: f32,
+    opacity: f32,
+    how: u32,
+    quad: vec4<f32>,
+    a: vec4<f32>,
+    b: vec4<f32>,
+    c: vec4<f32>,
+};
+@push_constant var draw: Draw;
+
+const CLIPPED = 1u;
+const LINEAR = 2u;              // colours leave the shader as light
+const THREE = 4u;               // the page has coverage for three stripes
+const PARTS = 8u;               // texels are given as parts of the picture
+
+struct Slot {
+    xx: f32, xy: f32, yx: f32, yy: f32,
+    dx: f32, dy: f32,
+    opacity: f32,
+    whole: u32,                 // it only moves, by whole pixels
+};
+struct Slots { list: array<Slot>, };
+@group(2) @binding(1) var<storage, read> slots: Slots;
+
+// What a fragment has to know of its record: the way from pixels back to the points that the record speaks of.
+struct Placed {
+    @builtin(position) position: vec4<f32>,
+    @location(0) @interpolate(flat) back: vec4<f32>,        // (x x + y z, x y + y w) are the first and the second coordinate
+    @location(1) @interpolate(flat) moved: vec2<f32>,
+    @location(2) @interpolate(flat) scale: f32,             // pixels per unit
+    @location(3) @interpolate(flat) opacity: f32,
+    @location(4) @interpolate(flat) record: u32,
+    @location(5) @interpolate(flat) whole: u32,
+};
+
+fn corner_of(vertex: u32) -> vec2<f32> { return vec2<f32>(f32(vertex & 1u), f32(vertex >> 1u)); }
+
+fn on_target(p: vec2<f32>, z: u32) -> vec4<f32> {
+    let at = (p - draw.origin) / draw.size * 2.0 - 1.0;
+    return vec4<f32>(at, f32(z + 1u) / 16777216.0, 1.0);
+}
+
+// A corner of the quad around `box`, half a pixel larger on every side, or `margin` if that is more: (m.x x + m.z y, m.y x + m.w y) + moved is the pixel of the point (x, y).
+fn place_by(vertex: u32, box: vec4<f32>, margin: vec2<f32>, z: u32, m: vec4<f32>, moved: vec2<f32>, opacity: f32, record: u32, whole: u32) -> Placed {
+    let area = m.x * m.w - m.y * m.z;
+    let one = select(1.0 / area, 0.0, area == 0.0);
+    let back = vec4<f32>(m.w, -m.y, -m.z, m.x) * one;
+    let more = max(0.5 * vec2<f32>(length(back.xz), length(back.yw)), margin);
+    let p = mix(box.xy - more, max(box.xy, box.zw) + more, corner_of(vertex));
+    let to = vec2<f32>(m.x * p.x + m.z * p.y, m.y * p.x + m.w * p.y) + moved;
+    return Placed(on_target(to, z), back, moved, sqrt(abs(area)), opacity, record, whole);
+}
+fn place(vertex: u32, box: vec4<f32>, z: u32, slot: u32, record: u32) -> Placed {
+    let s = slots.list[slot];
+    return place_by(vertex, box, vec2<f32>(0.0), z, vec4<f32>(s.xx, s.xy, s.yx, s.yy), vec2<f32>(s.dx, s.dy), s.opacity, record, s.whole);
+}
+// For a part of a page. When it isn't taken pixel by pixel, half a texel beyond its edge there is still something of it.
+fn place_texels(vertex: u32, at: vec2<i32>, size: vec2<i32>, z: u32, slot: u32, record: u32) -> Placed {
+    let s = slots.list[slot];
+    return place_by(vertex, vec4<f32>(vec4<i32>(at, at + size)), vec2<f32>(select(0.5, 0.0, s.whole != 0u)), z, vec4<f32>(s.xx, s.xy, s.yx, s.yy), vec2<f32>(s.dx, s.dy), s.opacity, record, s.whole);
+}
+
+// The middle of the pixel, on the target and in the record's own space.
+fn pixel(position: vec4<f32>) -> vec2<f32> { return position.xy + draw.origin; }
+fn local(in: Placed) -> vec2<f32> {
+    let p = pixel(in.position) - in.moved;
+    return vec2<f32>(in.back.x * p.x + in.back.z * p.y, in.back.y * p.x + in.back.w * p.y);
+}
+
+fn colour_of(word: u32) -> vec4<f32> {
+    return vec4<f32>(f32((word >> 16u) & 255u), f32((word >> 8u) & 255u), f32(word & 255u), f32(word >> 24u)) / 255.0;
+}
+fn light_of(c: vec3<f32>) -> vec3<f32> {
+    return select(pow((c + 0.055) / 1.055, vec3<f32>(2.4)), c / 12.92, c <= vec3<f32>(0.04045));
+}
+
+// --- Rectangles with corners
+
+// Corners can't be larger than half of the shorter side. In 64ths of a pixel.
+fn fitting(box: vec4<i32>, radii: vec4<i32>) -> vec4<f32> {
+    let sides = max(box.zw - box.xy, vec2<i32>(0));
+    return vec4<f32>(clamp(radii, vec4<i32>(0), vec4<i32>(min(sides.x, sides.y) >> 1u))) / 64.0;
+}
+fn boxed(box: vec4<i32>) -> vec4<f32> { return vec4<f32>(vec4<i32>(box.xy, max(box.xy, box.zw))) / 64.0; }
+
+// The distance of a point to the edge, negative inside. The corners are quarters of ellipses; that to an ellipse is the usual first guess, and no less than to the rectangle.
+fn edge_distance(p: vec2<f32>, box: vec4<f32>, across: vec4<f32>, along: vec4<f32>) -> f32 {
+    let left = 2.0 * p.x < box.x + box.z;
+    let top = 2.0 * p.y < box.y + box.w;
+    let i = select(select(2u, 3u, left), select(1u, 0u, left), top);
+    var r = vec2<f32>(across[i], along[i]);
+    if r.x <= 0.0 || r.y <= 0.0 { r = vec2<f32>(0.0); }
+    let e = vec2<f32>(select(p.x - box.z, box.x - p.x, left), select(p.y - box.w, box.y - p.y, top));
+    let q = e + r;
+    let flat_one = max(e.x, e.y);
+    if q.x <= 0.0 || q.y <= 0.0 { return flat_one; }
+    if r.x == r.y { return length(q) - r.x; }
+    let k = length(q / r);
+    return max((k - 1.0) * k / length(q / (r * r)), flat_one);
+}
+fn covered(distance_px: f32) -> f32 { return saturate(0.5 - distance_px); }
+
+fn clip_cover(p: vec2<f32>) -> f32 {
+    if (draw.flags & CLIPPED) == 0u { return 1.0; }
+    return covered(edge_distance(p, draw.clip_box, draw.clip_radii, draw.clip_radii));
+}

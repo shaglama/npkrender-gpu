@@ -1,0 +1,9 @@
+import base::{draw, pixel, clip_cover};
+@group(2) @binding(2) var layer: texture_2d<f32>;
+
+// A layer on its parent. `a.xy` is the pixel of the target that is its first texel.
+@fragment
+fn main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+    let p = pixel(position);
+    return textureLoad(layer, vec2<i32>(floor(p - draw.a.xy)), 0) * (draw.opacity * clip_cover(p));
+}

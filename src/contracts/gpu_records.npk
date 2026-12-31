@@ -1,0 +1,342 @@
+mod:gpu_records;
+
+// What a caller asks for: one description for one frame of one target. It is plain data: records of 32-bit words, one list for each kind, that shaders read as they are, and batches and layers that
+// say in which order. Every reference is a number, so a description can be kept and drawn again; what moves goes through a slot.
+//
+// Colours are 0xAARRGGBB. They are multiplied by alpha, but for those of glyphs, which are not.
+use "./gpu_types.npk".*;
+
+// --- Numbers in floating point, without calculating with them
+
+// v / 2^behind, as the bits of a number of 32 bits, rounded to the nearest and to the even one of two.
+pub func:f32_bits = uint32(int64:v, int64:behind) pure never fails {
+    if (v == 0i64) { pass 0u32; }
+    uint64:m = is (v < 0i64) : 0u64 -% (v =>! uint64) : v =>! uint64;
+    // The place of the highest bit
+    uint64:t = m;
+    int64:high = 0i64;
+    if ((t >> 32u64) != 0u64) { t = t >> 32u64; high = 32i64; }
+    if ((t >> 16u64) != 0u64) { t = t >> 16u64; high = high + 16i64; }
+    if ((t >> 8u64) != 0u64) { t = t >> 8u64; high = high + 8i64; }
+    if ((t >> 4u64) != 0u64) { t = t >> 4u64; high = high + 4i64; }
+    if ((t >> 2u64) != 0u64) { t = t >> 2u64; high = high + 2i64; }
+    if ((t >> 1u64) != 0u64) { high = high + 1i64; }
+    if (high <= 23i64) { m = m << ((23i64 - high) =>! uint64); }
+    else {
+        uint64:less = (high - 23i64) =>! uint64;
+        uint64:lost = m & ((1u64 << less) -% 1u64);
+        uint64:half = 1u64 << (less -% 1u64);
+        m = m >> less;
+        if ((lost > half) || ((lost == half) && ((m & 1u64) == 1u64))) { m = m +% 1u64; }
+        if (m >= 16777216u64) { m = m >> 1u64; high = high + 1i64; }
+    }
+    int64:exponent = (127i64 + high) - behind;
+    if ((exponent < 1i64) || (exponent > 254i64)) { pass 0u32; }
+    pass (((is (v < 0i64) : 2147483648u64 : 0u64) | ((exponent =>! uint64) << 23u64) | (m & 8388607u64)) =>! uint32);
+};
+pub fixed uint32:F32_ONE = 1065353216u32;
+
+// --- Slots: where records are put, and how much of them is seen
+
+// (xx X + yx Y + dx, xy X + yy Y + dy) is the pixel for the point (X, Y) of a record: 32 fractional bits, but for `dx` and `dy`, which are pixels with 16. To move something, only its slot has to change.
+#[derive(Copy)]
+pub struct:GpuSlot = { int64:xx; int64:yx; int64:xy; int64:yy; int64:dx; int64:dy; int64:opacity; };       // `opacity`: 0 to 255
+pub fixed GpuSlot:SLOT_AS_IT_IS = GpuSlot{ xx: 4294967296i64, yx: 0i64, xy: 0i64, yy: 4294967296i64, dx: 0i64, dy: 0i64, opacity: 255i64 };
+
+// --- Paint
+
+#[derive(Copy)]
+pub enum:GpuPaintKind = { Solid; Linear; Radial; Conic; };
+#[derive(Copy)]
+pub enum:GpuExtend = { Pad; Repeat; Reflect; };
+
+pub fixed int64:RAMP_ENTRIES = 1024i64;
+
+// Where a pixel is in a gradient. (xx X + yx Y + dx, xy X + yy Y + dy) is the point of the gradient's own space for the point (X, Y) in pixels, with 32 fractional bits.
+// Linear: t is its x. Radial: circles go from (focal_x, 0) with the radius focal_r at t = 0 to the unit circle at t = 1. Conic: t is its angle, clockwise from the right, as a part of a turn.
+// The colour is the texel floor(1024 t) of a row of 1,024 in a page of colours, without anything between two of them.
+#[derive(Copy)]
+pub struct:GpuPaint = {
+    GpuPaintKind:kind;
+    GpuExtend:extend;
+    uint32:color;               // of Solid
+    int64:ramp_x; int64:ramp_y;     // the first texel of the ramp in the batch's `page_a`
+    int64:xx; int64:yx; int64:dx;
+    int64:xy; int64:yy; int64:dy;
+    int64:focal_x; int64:focal_r;   // 16 fractional bits
+};
+pub func:solid_paint = GpuPaint(uint32:color) pure never fails {
+    pass GpuPaint{ kind: GpuPaintKind.Solid, extend: GpuExtend.Pad, color: color, ramp_x: 0i64, ramp_y: 0i64, xx: 0i64, yx: 0i64, dx: 0i64, xy: 0i64, yy: 0i64, dy: 0i64, focal_x: 0i64, focal_r: 0i64 };
+};
+
+// --- Records. `z` is the place in the order of its layer: what has a larger one is in front. `slot` is one of the description's
+
+// Whole pixels in one opaque colour. These are drawn first, and hide what is behind them before it costs anything. The slot may only move them by whole pixels.
+#[derive(Copy)]
+pub struct:GpuOpaque = { RectPx:box; uint32:color; int64:z; int64:slot; };
+
+// A rectangle with corners and a border inside of it.
+#[derive(Copy)]
+pub struct:GpuRRect = { RectQ6:box; CornersQ6:radii; SidesQ6:border; uint32:border_color; GpuPaint:paint; int64:z; int64:slot; };
+
+// The shadow of one, or, with `inset`, the one that its edge throws into it.
+#[derive(Copy)]
+pub struct:GpuShadow = { RectQ6:box; CornersQ6:radii; int64:dx; int64:dy; int64:spread; int64:sigma; uint32:color; bool:inset; int64:z; int64:slot; };
+
+// Coverage from the batch's `page_a`, pixel by pixel, in a colour that is not multiplied by alpha.
+#[derive(Copy)]
+pub struct:GpuGlyph = { int64:x; int64:y; int64:from_x; int64:from_y; int64:width; int64:height; uint32:color; int64:z; int64:slot; };
+
+// A part of a page of colours, or of an external image, at any size, with corners of its own.
+#[derive(Copy)]
+pub struct:GpuSprite = {
+    RectQ6:box;
+    // In texels with 16 fractional bits, up to 32767. Of an external image, whose size may change, 65536 is all of its width or height. The first may be larger than the second: a mirror image
+    int64:from_x0; int64:from_y0; int64:from_x1; int64:from_y1;
+    CornersQ6:radii;
+    uint32:tint;            // that its colours are multiplied by: 0xFFFFFFFF for nothing, 0x80808080 for one half of it
+    bool:smooth;            // between texels, too
+    int64:z; int64:slot;
+};
+
+// Coverage from the batch's `page_b`, pixel by pixel, filled with any paint: outlines that somebody has drawn already.
+#[derive(Copy)]
+pub struct:GpuPath = { int64:x; int64:y; int64:from_x; int64:from_y; int64:width; int64:height; GpuPaint:paint; int64:z; int64:slot; };
+
+// An outline drawn from its curves (slug_blob.npk), sharp at any size. (xx X + yx Y + dx, xy X + yy Y + dy) is the pixel for the point (X, Y) of the outline: 32 fractional bits, `dx` and `dy` with 16.
+#[derive(Copy)]
+pub struct:GpuSlug = {
+    int64:x0; int64:y0; int64:x1; int64:y1;             // the box of the outline, in its own units
+    int64:xx; int64:yx; int64:xy; int64:yy; int64:dx; int64:dy;
+    int64:bands_at; int64:bands_x; int64:bands_y;       // texels of the batch's `page_b`: rows one after the other
+    int64:curves_at;                                    // of `page_a`
+    bool:even_odd;
+    uint32:color;                                       // not multiplied by alpha
+    int64:z; int64:slot;
+};
+
+// A widget with a shader of its own. The box is whole pixels.
+#[derive(Copy)]
+pub struct:GpuCustom = { RectPx:box; int64:params_at; int64:params_bytes; int64:time_us; int64:z; };        // `params_at` in the description's `params`: a multiple of 4
+
+// --- Batches and layers
+
+#[derive(Copy)]
+pub enum:GpuBatchKind = {
+    Opaque;             // `count` records from `first` on
+    RRect;
+    Shadow;
+    Glyph;              // `page_a` is R8Unorm or LcdBgra8
+    Sprite;             // `page_a` is Bgra8Premul
+    External;           // sprites, too, that show the frame which an external image has now
+    Path;               // `page_a` has the ramps, `page_b` is R8Unorm
+    Slug;               // `page_a` is SlugCurveRgba16i, `page_b` SlugBandRg16u
+    Custom;             // one draw for each, with the pipeline `custom`
+    Layer;              // the layer `child` is put here
+    LayerMask;          // how much is left of what the layer has already: the alpha of `child`, or its luminance. Nothing outside of the scissor
+    PathMask;           // the same with the coverage of the path `first`
+};
+
+#[derive(Copy)]
+pub struct:GpuBatch = {
+    GpuBatchKind:kind;
+    int64:layer;
+    int64:first; int64:count;
+    RectPx:scissor;             // nothing is drawn outside of it
+    bool:clipped;               // and what is drawn is cut by a rectangle with corners
+    RectQ6:clip; CornersQ6:clip_radii;
+    int64:page_a; int64:page_b;
+    int64:external;
+    int64:custom;
+    int64:child;
+    int64:z;                    // of the child
+    bool:linear;                // glyphs and outlines are blended in linear light. That is right where what is behind them is opaque
+    bool:luminance;
+};
+pub func:batch_of = GpuBatch(GpuBatchKind:kind, int64:layer, int64:first, int64:count) pure never fails {
+    pass GpuBatch{ kind: kind, layer: layer, first: first, count: count, scissor: ALL_PIXELS, clipped: false, clip: RectQ6{ x0: 0i64, y0: 0i64, x1: 0i64, y1: 0i64 }, clip_radii: NO_CORNERS,
+                   page_a: 0i64, page_b: 0i64, external: 0i64, custom: 0i64, child: 0i64, z: 0i64, linear: false, luminance: false };
+};
+
+// As in CSS Compositing 1, and Plus, which adds
+#[derive(Copy)]
+pub enum:GpuBlend = { SrcOver; Multiply; Screen; Overlay; Darken; Lighten; ColorDodge; ColorBurn; HardLight; SoftLight; Difference; Exclusion; Hue; Saturation; Color; Luminosity; Plus; };
+
+// What is drawn alone first, and then put onto its parent. The first layer is the target itself, and only its `bounds` are looked at.
+#[derive(Copy)]
+pub struct:GpuLayer = {
+    int64:parent;               // a layer before this one
+    RectPx:bounds;
+    int64:opacity;              // 0 to 255
+    GpuBlend:blend;
+    int64:sigma;                // of the blur of what is behind it, with 6 fractional bits. 0 for none
+    uint32:tint;                // drawn there instead when the quality is NoBlur
+};
+pub func:layer_of = GpuLayer(int64:parent, RectPx:bounds) pure never fails { pass GpuLayer{ parent: parent, bounds: bounds, opacity: 255i64, blend: GpuBlend.SrcOver, sigma: 0i64, tint: 0u32 }; };
+
+// Batches of a layer are drawn in the order of the list, but the opaque ones come first.
+pub struct:GpuFrameDesc = {
+    RectPx:repaint;             // the pixels that are drawn again: all others are as they were. The description says what the whole picture is, wherever it is
+    uint32:clear_color;
+    List<GpuLayer>:layers;
+    List<GpuBatch>:batches;
+    List<uint32>:slots;         // the words of the records
+    List<uint32>:opaques; List<uint32>:rrects; List<uint32>:shadows; List<uint32>:glyphs; List<uint32>:sprites; List<uint32>:paths; List<uint32>:slugs;
+    List<GpuCustom>:customs;
+    List<uint8>:params;
+};
+
+pub func:frame_desc = GpuFrameDesc() never fails {
+    pass GpuFrameDesc{ repaint: ALL_PIXELS, clear_color: 0u32, layers: raw list_init::<GpuLayer>(4i64), batches: raw list_init::<GpuBatch>(32i64), slots: raw list_init::<uint32>(8i64),
+                       opaques: raw list_init::<uint32>(64i64), rrects: raw list_init::<uint32>(256i64), shadows: raw list_init::<uint32>(64i64), glyphs: raw list_init::<uint32>(1024i64),
+                       sprites: raw list_init::<uint32>(64i64), paths: raw list_init::<uint32>(16i64), slugs: raw list_init::<uint32>(16i64), customs: raw list_init::<GpuCustom>(1i64),
+                       params: raw list_init::<uint8>(16i64) };
+};
+// Empty, with the room that it had. The first slot moves nothing.
+pub func:clear_desc = NIL(GpuFrameDesc->:d) never fails {
+    d.repaint = ALL_PIXELS;
+    d.clear_color = 0u32;
+    drop list_clear(@d.layers);
+    drop list_clear(@d.batches);
+    drop list_clear(@d.slots);
+    drop list_clear(@d.opaques);
+    drop list_clear(@d.rrects);
+    drop list_clear(@d.shadows);
+    drop list_clear(@d.glyphs);
+    drop list_clear(@d.sprites);
+    drop list_clear(@d.paths);
+    drop list_clear(@d.slugs);
+    drop list_clear(@d.customs);
+    drop list_clear(@d.params);
+    pass NIL;
+};
+
+// --- Words. The shaders have the same structs: tests/wp10_shaders.py compares every place
+
+pub fixed int64:SLOT_WORDS = 8i64;          // xx, xy, yx, yy, dx, dy, opacity, whether it is only a move by whole pixels
+pub fixed int64:OPAQUE_WORDS = 7i64;        // box, colour, z, slot
+pub fixed int64:RRECT_WORDS = 25i64;        // box, radii, border, fill, border colour, z, bits, ramp, matrix, focal point
+pub fixed int64:SHADOW_WORDS = 15i64;       // box, radii, move, spread, sigma, colour, z, bits
+pub fixed int64:GLYPH_WORDS = 7i64;         // place, texel, size, colour, z, slot
+pub fixed int64:SPRITE_WORDS = 15i64;       // box, texels, radii, tint, z, bits
+pub fixed int64:PATH_WORDS = 16i64;         // place, texel, size, fill, z, bits, ramp, matrix, focal point
+pub fixed int64:SLUG_WORDS = 16i64;         // box, matrix, move, bands, how many, curves, colour, z, bits
+
+pub fixed int64:SLOT_BITS = 1023i64;        // of the word `bits`
+pub fixed int64:PAINT_SHIFT = 10i64;        // 2 bits
+pub fixed int64:EXTEND_SHIFT = 12i64;       // 2 bits
+pub fixed int64:FLAG_BIT = 16384i64;        // inset, smooth, even-odd
+
+func:w32 = uint32(int64:v) pure never fails { pass (v =>! uint32); };
+func:q6 = uint32(int64:v) pure never fails { pass ((raw clamp_coord(v)) =>! uint32); };
+func:px = uint32(int64:v) pure never fails { pass ((is (v < -262144i64) : -262144i64 : (is (v > 262144i64) : 262144i64 : v)) =>! uint32); };
+func:two = uint32(int64:lo, int64:hi) pure never fails { pass (((lo & 65535i64) | ((hi & 65535i64) << 16i64)) =>! uint32); };
+func:has_bit = int64(bool:b) pure never fails { pass (is (b) : FLAG_BIT : 0i64); };
+
+func:put_all = int64(List<uint32>->:to, fixed uint32[]:w) never fails {
+    int64:at = to.count;
+    int64:i = 0i64;
+    while (i < w.len) decreases (w.len - i) { drop list_push(to, w[i]); i = i + 1i64; }
+    pass (at / w.len);
+};
+
+func:gradient_words = uint32[8](GpuPaint:p) never fails {
+    pass [raw f32_bits(p.xx, 32i64), raw f32_bits(p.xy, 32i64), raw f32_bits(p.yx, 32i64), raw f32_bits(p.yy, 32i64), raw f32_bits(p.dx, 32i64), raw f32_bits(p.dy, 32i64), raw f32_bits(p.focal_x, 16i64),
+          raw f32_bits(p.focal_r, 16i64)];
+};
+func:paint_bits = int64(GpuPaint:p) pure never fails { pass (((p.kind =>! int64) << PAINT_SHIFT) | ((p.extend =>! int64) << EXTEND_SHIFT)); };
+
+// The words of a slot.
+pub func:slot_words = uint32[8](GpuSlot:s) never fails {
+    bool:whole = ((s.xx == 4294967296i64) && (s.yx == 0i64) && (s.xy == 0i64) && (s.yy == 4294967296i64) && ((s.dx & 65535i64) == 0i64) && ((s.dy & 65535i64) == 0i64));
+    int64:o = is (s.opacity < 0i64) : 0i64 : (is (s.opacity > 255i64) : 255i64 : s.opacity);
+    // The nearest number to o / 255: what is behind 40 bits of the quotient can't matter
+    pass [raw f32_bits(s.xx, 32i64), raw f32_bits(s.xy, 32i64), raw f32_bits(s.yx, 32i64), raw f32_bits(s.yy, 32i64), raw f32_bits(s.dx, 16i64), raw f32_bits(s.dy, 16i64),
+          raw f32_bits(((o << 40i64) + 127i64) / 255i64, 40i64), is (whole) : 1u32 : 0u32];
+};
+
+// Each gives the number of the record in its list.
+pub func:add_slot = int64(GpuFrameDesc->:d, GpuSlot:s) never fails { uint32[8]:w = raw slot_words(s); pass (raw put_all(@d.slots, w[0i64...8i64])); };
+pub func:set_slot = bool(GpuFrameDesc->:d, int64:slot, GpuSlot:s) never fails {
+    if ((slot < 0i64) || (slot >= d.slots.count >> 3i64)) { pass false; }
+    uint32[8]:w = raw slot_words(s);
+    int64:i = 0i64;
+    while (i < 8i64) decreases (8i64 - i) { d.slots[(8i64 * slot) + i] = w[i]; i = i + 1i64; }
+    pass true;
+};
+pub func:add_opaque = int64(GpuFrameDesc->:d, GpuOpaque:r) never fails {
+    uint32[7]:w = [raw px(r.box.x0), raw px(r.box.y0), raw px(r.box.x1), raw px(r.box.y1), r.color, raw w32(r.z), raw w32(r.slot)];
+    pass (raw put_all(@d.opaques, w[0i64...7i64]));
+};
+pub func:add_rrect = int64(GpuFrameDesc->:d, GpuRRect:r) never fails {
+    uint32[8]:g = raw gradient_words(r.paint);
+    uint32[25]:w = [raw q6(r.box.x0), raw q6(r.box.y0), raw q6(r.box.x1), raw q6(r.box.y1),
+                    raw q6(r.radii.top_left), raw q6(r.radii.top_right), raw q6(r.radii.bottom_right), raw q6(r.radii.bottom_left),
+                    raw q6(r.border.top), raw q6(r.border.right), raw q6(r.border.bottom), raw q6(r.border.left),
+                    r.paint.color, r.border_color, raw w32(r.z), raw w32(r.slot | (raw paint_bits(r.paint))), raw two(r.paint.ramp_x, r.paint.ramp_y),
+                    g[0i64], g[1i64], g[2i64], g[3i64], g[4i64], g[5i64], g[6i64], g[7i64]];
+    pass (raw put_all(@d.rrects, w[0i64...25i64]));
+};
+pub func:add_shadow = int64(GpuFrameDesc->:d, GpuShadow:r) never fails {
+    uint32[15]:w = [raw q6(r.box.x0), raw q6(r.box.y0), raw q6(r.box.x1), raw q6(r.box.y1),
+                    raw q6(r.radii.top_left), raw q6(r.radii.top_right), raw q6(r.radii.bottom_right), raw q6(r.radii.bottom_left),
+                    raw q6(r.dx), raw q6(r.dy), raw q6(r.spread), raw q6(r.sigma), r.color, raw w32(r.z), raw w32(r.slot | (raw has_bit(r.inset)))];
+    pass (raw put_all(@d.shadows, w[0i64...15i64]));
+};
+pub func:add_glyph = int64(GpuFrameDesc->:d, GpuGlyph:r) never fails {
+    uint32[7]:w = [raw px(r.x), raw px(r.y), raw two(r.from_x, r.from_y), raw two(r.width, r.height), r.color, raw w32(r.z), raw w32(r.slot)];
+    pass (raw put_all(@d.glyphs, w[0i64...7i64]));
+};
+pub func:add_sprite = int64(GpuFrameDesc->:d, GpuSprite:r) never fails {
+    uint32[15]:w = [raw q6(r.box.x0), raw q6(r.box.y0), raw q6(r.box.x1), raw q6(r.box.y1), raw w32(r.from_x0), raw w32(r.from_y0), raw w32(r.from_x1), raw w32(r.from_y1),
+                    raw q6(r.radii.top_left), raw q6(r.radii.top_right), raw q6(r.radii.bottom_right), raw q6(r.radii.bottom_left), r.tint, raw w32(r.z), raw w32(r.slot | (raw has_bit(r.smooth)))];
+    pass (raw put_all(@d.sprites, w[0i64...15i64]));
+};
+pub func:add_path = int64(GpuFrameDesc->:d, GpuPath:r) never fails {
+    uint32[8]:g = raw gradient_words(r.paint);
+    uint32[16]:w = [raw px(r.x), raw px(r.y), raw two(r.from_x, r.from_y), raw two(r.width, r.height), r.paint.color, raw w32(r.z), raw w32(r.slot | (raw paint_bits(r.paint))),
+                    raw two(r.paint.ramp_x, r.paint.ramp_y), g[0i64], g[1i64], g[2i64], g[3i64], g[4i64], g[5i64], g[6i64], g[7i64]];
+    pass (raw put_all(@d.paths, w[0i64...16i64]));
+};
+pub func:add_slug = int64(GpuFrameDesc->:d, GpuSlug:r) never fails {
+    uint32[16]:w = [raw q6(r.x0), raw q6(r.y0), raw q6(r.x1), raw q6(r.y1), raw f32_bits(r.xx, 32i64), raw f32_bits(r.xy, 32i64), raw f32_bits(r.yx, 32i64), raw f32_bits(r.yy, 32i64),
+                    raw f32_bits(r.dx, 16i64), raw f32_bits(r.dy, 16i64), raw w32(r.bands_at), raw two(r.bands_x, r.bands_y), raw w32(r.curves_at), r.color, raw w32(r.z),
+                    raw w32(r.slot | (raw has_bit(r.even_odd)))];
+    pass (raw put_all(@d.slugs, w[0i64...16i64]));
+};
+pub func:add_custom = int64(GpuFrameDesc->:d, GpuCustom:r) never fails { int64:at = d.customs.count; drop list_push(@d.customs, r); pass at; };
+
+// Bytes for custom shaders, whose place is a multiple of 4. Where they begin.
+pub func:add_params = int64(GpuFrameDesc->:d, fixed uint8[]:bytes) never fails {
+    int64:at = d.params.count;
+    int64:i = 0i64;
+    while (i < bytes.len) decreases (bytes.len - i) { drop list_push(@d.params, bytes[i]); i = i + 1i64; }
+    while ((d.params.count & 3i64) != 0i64) unbounded { drop list_push(@d.params, 0u8); }
+    pass at;
+};
+pub func:add_layer = int64(GpuFrameDesc->:d, GpuLayer:l) never fails { int64:at = d.layers.count; drop list_push(@d.layers, l); pass at; };
+pub func:add_batch = int64(GpuFrameDesc->:d, GpuBatch:b) never fails { int64:at = d.batches.count; drop list_push(@d.batches, b); pass at; };
+
+// Where the words `z` and `bits` of a record are: `bits` is the one behind.
+pub func:z_word = int64(GpuBatchKind:k) pure never fails {
+    pick (k) {
+        (GpuBatchKind.RRect, GpuBatchKind.Slug) { pass 14i64; },
+        (GpuBatchKind.Shadow, GpuBatchKind.Sprite, GpuBatchKind.External) { pass 13i64; },
+        (*) { pass 5i64; }
+    }
+};
+pub func:record_words = int64(GpuBatchKind:k) pure never fails {
+    pick (k) {
+        (GpuBatchKind.Opaque) { pass OPAQUE_WORDS; },
+        (GpuBatchKind.RRect) { pass RRECT_WORDS; },
+        (GpuBatchKind.Shadow) { pass SHADOW_WORDS; },
+        (GpuBatchKind.Glyph) { pass GLYPH_WORDS; },
+        (GpuBatchKind.Sprite, GpuBatchKind.External) { pass SPRITE_WORDS; },
+        (GpuBatchKind.Path, GpuBatchKind.PathMask) { pass PATH_WORDS; },
+        (GpuBatchKind.Slug) { pass SLUG_WORDS; },
+        (*) { pass 0i64; }
+    }
+};
+
+// Depth goes from 0, where nothing is, to 2^24 - 1. A number in floating point has each of them exactly.
+pub fixed int64:Z_MOST = 16777214i64;

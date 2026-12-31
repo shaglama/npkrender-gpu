@@ -1,0 +1,14 @@
+// The quad for a shader of a widget (`@gui_fragment` of npkshader), whose viewport is the widget. The first 12 bytes are what such a shader wants.
+struct Widget { rect_px: vec2<f32>, time_s: f32, depth: f32, };
+@push_constant var widget: Widget;
+
+struct Out {
+    @builtin(position) position: vec4<f32>,
+    @location(0) in_uv: vec2<f32>,
+};
+
+@vertex
+fn main(@builtin(vertex_index) vertex: u32) -> Out {
+    let uv = vec2<f32>(f32(vertex & 1u), f32(vertex >> 1u));
+    return Out(vec4<f32>(uv * 2.0 - 1.0, widget.depth, 1.0), uv);
+}

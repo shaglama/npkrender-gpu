@@ -1,0 +1,162 @@
+mod:targets;
+
+// What frames are drawn to: windows of an X server, images that somebody else shows, and memory. A window's own images have nothing in them when they come back, so a picture of the window is kept, into
+// which only what has changed is drawn, and which is copied to them.
+use "../../../npkvulkan/src/api/npkvulkan_api.npk".*;
+use "../contracts/gpu_types.npk".*;
+
+#[derive(Copy)]
+pub enum:TargetKind = { Window; Shared; Memory; };
+#[derive(Copy)]
+pub struct:GpuTarget = {
+    bool:there;
+    TargetKind:kind;
+    VkSwapchainId:surface;
+    int64:width; int64:height;              // that the caller has asked for
+    VkImageId:kept; int64:kept_width; int64:kept_height;        // of a window
+    bool:known;                             // something has been drawn into it
+};
+pub fixed GpuTarget:NO_TARGET = GpuTarget{ there: false, kind: TargetKind.Memory, surface: VkSwapchainId{ slot: 0i32, gen: 0u32 }, width: 0i64, height: 0i64, kept: VkImageId{ slot: 0i32, gen: 0u32 },
+                                           kept_width: 0i64, kept_height: 0i64, known: false };
+
+pub struct:GpuTargets = { GpuTarget[16]:list; int64[16]:ids; int64:count; };
+pub func:no_targets = GpuTargets() never fails { pass GpuTargets{ list: [], ids: [], count: 0i64 }; };
+
+pub func:target_place = int64(GpuTargets->:t, GpuTargetId:id) never fails {
+    int64:slot = raw slot_of(id.id);
+    if ((id.id < 1i64) || (slot >= 16i64)) { pass -1i64; }
+    pass (is (t.list[slot].there && (t.ids[slot] == id.id)) : slot : -1i64);
+};
+func:free_target = int64(GpuTargets->:t, int64:room) never fails {
+    int64:i = 0i64;
+    while ((i < 16i64) && (i < room)) decreases (16i64 - i) { if (!t.list[i].there) { pass i; } i = i + 1i64; }
+    pass -1i64;
+};
+func:add_target = GpuTargetId(GpuTargets->:t, int64:slot, TargetKind:kind, VkSwapchainId:s, int64:width, int64:height, int64:first_turn) never fails {
+    int64:id = is (t.ids[slot] == 0i64) : raw id_of(slot, first_turn) : raw id_after(0i64 - t.ids[slot]);
+    t.list[slot] = GpuTarget{ there: true, kind: kind, surface: s, width: width, height: height, kept: VkImageId{ slot: 0i32, gen: 0u32 }, kept_width: 0i64, kept_height: 0i64, known: false };
+    t.ids[slot] = id;
+    pass GpuTargetId{ id: id };
+};
+
+func:size_is_good = bool(VulkanContext->:c, int64:width, int64:height) never fails {
+    pass ((width >= 0i64) && (height >= 0i64) && (width <= 16384i64) && (height <= 16384i64) && (width <= c.link.driver.caps.max_image_side) && (height <= c.link.driver.caps.max_image_side));
+};
+
+pub async func:target_for_window = GpuTargetId(VulkanContext->:c, GpuTargets->:t, int64:window, int64:width, int64:height, bool:newest, int64:room, int64:first_turn) {
+    if (!(raw size_is_good(c, width, height))) { fail EGpuRefused; }
+    if (!c.link.driver.caps.can_present_x11) { fail EGpuUnsupported; }
+    int64:slot = raw free_target(t, room);
+    if (slot < 0i64) { fail EGpuOutOfMemory; }
+    VkSwapchainId:s = relay (await vk_surface_x11(c, window, width, height, newest));
+    pass (raw add_target(t, slot, TargetKind.Window, s, width, height, first_turn));
+};
+pub async func:target_for_others = GpuTargetId(VulkanContext->:c, GpuTargets->:t, GpuDmaBufConstraints->:k, int64:width, int64:height, int64:room, int64:first_turn) {
+    if (!(raw size_is_good(c, width, height))) { fail EGpuRefused; }
+    if (!c.link.driver.caps.can_export_dmabuf) { fail EGpuUnsupported; }
+    int64:slot = raw free_target(t, room);
+    if (slot < 0i64) { fail EGpuOutOfMemory; }
+    DmaBufConstraints:d = DmaBufConstraints{ fourcc: k.fourcc, modifiers: [], modifier_count: is (k.count < 0i64) : 0i64 : (is (k.count > 64i64) : 64i64 : k.count) };
+    int64:i = 0i64;
+    while (i < d.modifier_count) decreases (d.modifier_count - i) { d.modifiers[i] = k.modifiers[i]; i = i + 1i64; }
+    VkSwapchainId:s = relay (await vk_surface_dmabuf(c, @d, width, height));
+    pass (raw add_target(t, slot, TargetKind.Shared, s, width, height, first_turn));
+};
+pub async func:target_in_memory = GpuTargetId(VulkanContext->:c, GpuTargets->:t, int64:width, int64:height, int64:room, int64:first_turn) {
+    if (!(raw size_is_good(c, width, height))) { fail EGpuRefused; }
+    int64:slot = raw free_target(t, room);
+    if (slot < 0i64) { fail EGpuOutOfMemory; }
+    VkSwapchainId:s = relay (await vk_surface_offscreen(c, width, height));
+    pass (raw add_target(t, slot, TargetKind.Memory, s, width, height, first_turn));
+};
+
+func:forget_kept = NIL(VulkanContext->:c, GpuTargets->:t, int64:i) never fails {
+    if (t.list[i].kept_width > 0i64) { discard(raw vk_destroy_image(c, t.list[i].kept)); }
+    t.list[i].kept_width = 0i64;
+    t.list[i].kept_height = 0i64;
+    t.list[i].known = false;
+    pass NIL;
+};
+pub func:resize_target = NIL(VulkanContext->:c, GpuTargets->:t, int64:i, int64:width, int64:height) {
+    if (!(raw size_is_good(c, width, height))) { fail EGpuRefused; }
+    relay vk_surface_resize(c, t.list[i].surface, width, height);
+    if ((t.list[i].kind == TargetKind.Memory) && ((t.list[i].width != width) || (t.list[i].height != height))) { t.list[i].known = false; }
+    t.list[i].width = width;
+    t.list[i].height = height;
+    pass NIL;
+};
+// When this returns, nothing of the device has to do with the window any more.
+pub async func:destroy_target = NIL(VulkanContext->:c, GpuTargets->:t, int64:i) {
+    drop forget_kept(c, t, i);
+    t.list[i].there = false;
+    relay (await vk_surface_destroy(c, t.list[i].surface));
+    pass NIL;
+};
+
+// --- Frames
+
+// Where a frame goes: `image` is drawn into, and copied to `shown` when that isn't 0.
+#[derive(Copy)]
+pub struct:DrawnInto = { GpuOutcome:outcome; int64:image; int64:shown; int64:index; int64:age; int64:width; int64:height; };
+
+func:outcome_of = GpuOutcome(PresentOutcome:o, GpuOutcome:good) pure never fails {
+    pick (o) {
+        (PresentOutcome.Presented, PresentOutcome.Suboptimal) { pass good; },
+        (PresentOutcome.OutOfDate) { pass GpuOutcome.NeedsResize; },
+        (PresentOutcome.SurfaceLost) { pass GpuOutcome.SurfaceLost; },
+        (PresentOutcome.TimedOut) { pass GpuOutcome.TimedOut; },
+        (PresentOutcome.NoFreeImage) { pass GpuOutcome.NoFreeImage; },
+        (PresentOutcome.Skipped) { pass GpuOutcome.Skipped; }
+    }
+};
+
+pub async func:begin_target = DrawnInto(VulkanContext->:c, GpuTargets->:t, int64:i) {
+    FrameTarget:f = relay (await vk_begin_frame(c, t.list[i].surface));
+    DrawnInto:d = DrawnInto{ outcome: raw outcome_of(f.outcome, GpuOutcome.Ready), image: f.image, shown: 0i64, index: is (t.list[i].kind == TargetKind.Shared) : f.index : -1i64, age: f.age, width: f.width,
+                             height: f.height };
+    if (d.outcome != GpuOutcome.Ready) { pass d; }
+    if (t.list[i].kind == TargetKind.Window) {
+        if ((t.list[i].kept_width != f.width) || (t.list[i].kept_height != f.height)) {
+            drop forget_kept(c, t, i);
+            VkImageId:m = relay (await vk_create_image(c, ImageDesc{ format: FORMAT_B8G8R8A8_UNORM, second_format: FORMAT_B8G8R8A8_SRGB, width: f.width, height: f.height, levels: 1i64,
+                                                                     usage: IMAGE_COLOR | IMAGE_COPY_FROM | IMAGE_COPY_TO }));
+            t.list[i].kept = m;
+            t.list[i].kept_width = f.width;
+            t.list[i].kept_height = f.height;
+        }
+        d.shown = f.image;
+        d.image = raw image_handle(t.list[i].kept);
+        d.age = is (t.list[i].known) : 1i64 : 0i64;
+    }
+    pass d;
+};
+// After all passes of the frame: what is needed to show it.
+pub func:copy_to_window = NIL(VulkanContext->:c, DrawnInto:d) never fails {
+    if (d.shown == 0i64) { pass NIL; }
+    drop add_transfer_pass(@c.graph);
+    drop pass_copies_from(@c.graph, d.image, 0i64);
+    drop pass_copies_to(@c.graph, d.shown, 0i64, true);
+    drop graph_copy_image(@c.graph, d.image, 0i64, 0i64, d.shown, ImagePart{ level: 0i64, x: 0i64, y: 0i64, width: d.width, height: d.height });
+    drop end_pass(@c.graph);
+    pass NIL;
+};
+pub async func:present_target = GpuOutcome(VulkanContext->:c, GpuTargets->:t, int64:i, RectPx:changed) {
+    int64[4]:damage = [changed.x0, changed.y0, changed.x1 - changed.x0, changed.y1 - changed.y0];
+    PresentOutcome:o = relay (await vk_submit_and_present(c, t.list[i].surface, damage[0i64...(is (raw pixels_are_empty(changed)) : 0i64 : 4i64)]));
+    // What is kept has the frame, whatever the window system made of it
+    t.list[i].known = true;
+    pass (raw outcome_of(o, GpuOutcome.Presented));
+};
+
+// The pixels of the last frame, four bytes each, blue first. Not of images that others show: they have them already.
+pub async func:read_target = NIL(VulkanContext->:c, GpuTargets->:t, int64:i, uint8[]:out) {
+    if ((t.list[i].kind == TargetKind.Shared) || (!t.list[i].known)) { fail EGpuRefused; }
+    if (t.list[i].kind == TargetKind.Window) {
+        if (out.len != 4i64 * (t.list[i].kept_width * t.list[i].kept_height)) { fail EGpuRefused; }
+        relay (await vk_readback_image(c, raw image_handle(t.list[i].kept), 0i64, 0i64, t.list[i].kept_width, t.list[i].kept_height, out));
+        pass NIL;
+    }
+    if (out.len != 4i64 * (t.list[i].width * t.list[i].height)) { fail EGpuRefused; }
+    relay (await vk_readback_frame(c, t.list[i].surface, out));
+    pass NIL;
+};

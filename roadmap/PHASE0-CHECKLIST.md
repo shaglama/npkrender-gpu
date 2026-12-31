@@ -20,10 +20,6 @@ Each seed compiles with `npkc --extra-picky=no-wildx`, links and exits `0` at `-
 
 It was created on 2026-12-27, after the third review pass, as the GPU twin of `npkrender-fb`. Section 2 of the blueprint lists the work that moved here from `npkvulkan` (`PORT-VK-06`, `WP-VK-13`, `WP-VK-27`, the built-in pipeline set of `WP-VK-19`) and from `npkrender-scene` (the record layouts of `WP-RGUI-09`, the pass graph of `WP-RGUI-10`, `WP-RGUI-14`, `WP-RGUI-35`, `AT-RGUI-10`). Those ids keep their rows where they were, marked moved.
 
-## What Can Start Before `npkvulkan` Is Built
-
-Phase 0 (`WP-GPU-01..02`) and Track A (`WP-GPU-03..05`: validation and the frame planner) import nothing from `npkvulkan`. The shader modules (`WP-GPU-06..09`) need only `npkvulkan`'s `SpirvBuilder` and validator (`WP-VK-11`, `WP-VK-12`).
-
 ## Open Requests to Nitpick
 
 The plan works without these; each one removes a limit named in the blueprint.

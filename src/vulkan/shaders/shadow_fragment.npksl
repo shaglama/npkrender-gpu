@@ -1,0 +1,53 @@
+import base::{Placed, pixel, local, colour_of, fitting, boxed, edge_distance, covered, clip_cover};
+import shadow_record::{records, INSET, thrown, thrown_radii};
+
+// erf(x / sqrt(2) / sigma), by Raph Levien's formula: off by less than 1 of 2,000.
+fn part_below(x: f32, sigma: f32) -> f32 {
+    let y = x / sigma * 0.7978845608;
+    let yy = y * y;
+    let v = y + (0.24295 + (0.03395 + 0.0104 * yy) * yy) * (y * yy);
+    return v * inverseSqrt(1.0 + v * v);
+}
+// How far a corner takes the side in, for the rows that go through it.
+fn taken(r: f32, zone: f32) -> f32 {
+    let z = clamp(zone, 0.0, r);
+    return r - sqrt(max(r * r - z * z, 0.0));
+}
+
+// The height is cut into four parts between 15/8 sigmas above and below the pixel. Each counts as much as the curve has there, and is as wide as the rectangle is in its middle.
+fn shade(p: vec2<f32>, box: vec4<f32>, radii: vec4<f32>, sigma: f32) -> f32 {
+    let low = box.y - p.y;
+    let high = box.w - p.y;
+    let a = clamp(-1.875 * sigma, low, high);
+    let b = clamp(1.875 * sigma, low, high);
+    var sum = 0.0;
+    for (var k = 0; k < 4; k++) {
+        let first = a + (b - a) * f32(k) / 4.0;
+        let last = a + (b - a) * f32(k + 1) / 4.0;
+        let weight = part_below(select(last, high, k == 3), sigma) - part_below(select(first, low, k == 0), sigma);
+        let y = p.y + (first + last) * 0.5;
+        let left = box.x + max(taken(radii.x, box.y + radii.x - y), taken(radii.w, y - box.w + radii.w));
+        let right = box.z - max(taken(radii.y, box.y + radii.y - y), taken(radii.z, y - box.w + radii.z));
+        sum += weight * (part_below(right - p.x, sigma) - part_below(left - p.x, sigma));
+    }
+    return saturate(sum / 4.0);
+}
+
+@fragment
+fn main(in: Placed) -> @location(0) vec4<f32> {
+    let r = records.list[in.record];
+    let p = local(in);
+    let raw_box = thrown(r);
+    let box = boxed(raw_box);
+    let radii = fitting(raw_box, thrown_radii(r));
+    var cover = 0.0;
+    if box.x < box.z && box.y < box.w {
+        if r.sigma < 20 { cover = covered(edge_distance(p, box, radii, radii) * in.scale); }
+        else { cover = shade(p, box, radii, f32(r.sigma) / 64.0); }
+    }
+    if (r.bits & INSET) != 0u {
+        let own = fitting(r.box, r.radii);
+        cover = (1.0 - cover) * covered(edge_distance(p, boxed(r.box), own, own) * in.scale);
+    }
+    return colour_of(r.color) * (cover * clip_cover(pixel(in.position)) * in.opacity);
+}

@@ -1,0 +1,18 @@
+import base::{on_target, corner_of, colour_of, slots};
+
+struct Opaque { box: vec4<i32>, color: u32, z: u32, slot: u32, };
+struct Opaques { list: array<Opaque>, };
+@group(2) @binding(0) var<storage, read> records: Opaques;
+
+struct Flat {
+    @builtin(position) position: vec4<f32>,
+    @location(0) @interpolate(flat) color: vec4<f32>,
+};
+
+@vertex
+fn main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> Flat {
+    let r = records.list[instance];
+    let s = slots.list[r.slot & 1023u];
+    let box = vec4<f32>(r.box);
+    return Flat(on_target(mix(box.xy, max(box.xy, box.zw), corner_of(vertex)) + vec2<f32>(s.dx, s.dy), r.z), colour_of(r.color));
+}

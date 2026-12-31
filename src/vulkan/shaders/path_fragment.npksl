@@ -1,0 +1,17 @@
+import base::{Placed, pixel, local, colour_of, clip_cover};
+import paint::{ramp_texel};
+import path_record::{records, path_cover, in_two};
+@group(2) @binding(2) var ramps: texture_2d<f32>;
+
+@fragment
+fn main(in: Placed) -> @location(0) vec4<f32> {
+    let r = records.list[in.record];
+    let p = local(in);
+    var color = colour_of(r.fill);
+    if ((r.bits >> 10u) & 3u) != 0u {
+        let i = ramp_texel(p, r.bits, r.matrix, r.focal);
+        color = textureLoad(ramps, in_two(r.ramp) + vec2<i32>(max(i, 0), 0), 0);
+        if i < 0 { color = vec4<f32>(0.0); }
+    }
+    return color * (path_cover(p - vec2<f32>(r.at), in_two(r.texel), in_two(r.size), in.whole != 0u) * clip_cover(pixel(in.position)) * in.opacity);
+}

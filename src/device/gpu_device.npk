@@ -1,0 +1,48 @@
+mod:gpu_device;
+
+// What a device has to do for the renderer: hold pages, pipelines and targets, and draw whole frames from a plan. Vulkan is the only one so far. Another would share the records, the check, the plan and,
+// once npkshader writes other languages, the shaders; how it draws a pass is its own business. This is a seam inside this library, and it may move when the second one comes.
+use "../contracts/gpu_types.npk".*;
+use "../contracts/gpu_records.npk".*;
+use "../plan/frame_plan.npk".*;
+use "../plan/frame_validate.npk".*;
+
+pub trait:GpuDevice = {
+    func:caps = GpuCaps(Self->:self) never fails;
+    func:is_lost = bool(Self->:self) never fails;
+    func:fault = GpuFaultKind(Self->:self) never fails;
+    func:fault_words = string(Self->:self) never fails;
+    func:next_seed = int64(Self->:self) never fails;
+    func:driver_process = int64(Self->:self) never fails;
+    async func:next_step = GpuProgress(Self->:self);
+    async func:counters = GpuCounters(Self->:self);
+    async func:leave = NIL(Self->:self);
+
+    async func:new_page = GpuPageId(Self->:self, GpuPageFormat:format, int64:width, int64:height);
+    async func:fill_page = NIL(Self->:self, GpuPageId:page, int64:x, int64:y, int64:width, int64:height, fixed uint8[]:bytes, int64:stride);
+    async func:fill_plane = NIL(Self->:self, GpuPageId:page, int64:plane, fixed uint8[]:bytes, int64:stride);
+    func:drop_page = bool(Self->:self, GpuPageId:page) never fails;
+    func:new_external = GpuExternalId(Self->:self);
+    func:show_external = bool(Self->:self, GpuExternalId:id, GpuPageId:page, GpuVideoColor:color) never fails;
+    func:drop_external = bool(Self->:self, GpuExternalId:id) never fails;
+    async func:new_custom = GpuCustomId(Self->:self, fixed uint32[]:shader, int64:params_bytes);
+    async func:other_custom = NIL(Self->:self, GpuCustomId:id, fixed uint32[]:shader, int64:params_bytes);
+    func:drop_custom = bool(Self->:self, GpuCustomId:id) never fails;
+
+    async func:new_window = GpuTargetId(Self->:self, int64:window, int64:width, int64:height, bool:newest);
+    async func:new_shared = GpuTargetId(Self->:self, GpuDmaBufConstraints->:takes, int64:width, int64:height);
+    async func:new_memory = GpuTargetId(Self->:self, int64:width, int64:height);
+    func:other_size = NIL(Self->:self, GpuTargetId:t, int64:width, int64:height);
+    async func:drop_target = NIL(Self->:self, GpuTargetId:t);
+    func:shared_image = GpuDmaBufImage(Self->:self, GpuTargetId:t, int64:image);
+    func:is_shown = NIL(Self->:self, GpuTargetId:t, int64:image);
+    func:is_free = NIL(Self->:self, GpuTargetId:t, int64:image);
+    func:is_transparent = bool(Self->:self, GpuTargetId:t);
+
+    // One frame at a time, for one target: begin, and then draw or cancel
+    async func:begin = GpuTargetFrame(Self->:self, GpuTargetId:t);
+    func:verdict = GpuVerdict(Self->:self, GpuFrameDesc->:d, GpuLimits:limits) never fails;
+    async func:render = GpuFrameResult(Self->:self, GpuFrameDesc->:d, FramePlan->:plan);
+    func:cancel = NIL(Self->:self) never fails;
+    async func:read_back = NIL(Self->:self, GpuTargetId:t, uint8[]:out);
+};

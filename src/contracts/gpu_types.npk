@@ -1,0 +1,218 @@
+mod:gpu_types;
+
+// What this library and its callers have to agree on: numbers for things, limits, and what a device can do. Nothing here names a graphics interface: Vulkan is the first device, not the last.
+
+// --- Errors
+
+pub error:EGpuUnsupported;          // there is no device that is good enough, or this one can't do what was asked for
+pub error:EGpuLost;                 // the device is gone, and everything on it. gpu_fault says why; gpu_shutdown and a new renderer are the only way on
+pub error:EGpuRefused;              // the caller has asked for something that makes no sense. Nothing has happened
+pub error:EGpuOutOfMemory;          // there is no room for this one thing
+
+// --- Numbers for things
+
+// A place in a table and how often it has been used, so that the number of something that was destroyed never means something else later. 0 is nobody's.
+#[derive(Copy)]
+pub struct:GpuTargetId = { int64:id; };
+#[derive(Copy)]
+pub struct:GpuPageId = { int64:id; };
+#[derive(Copy)]
+pub struct:GpuExternalId = { int64:id; };
+#[derive(Copy)]
+pub struct:GpuCustomId = { int64:id; };
+
+pub fixed int64:ID_SLOTS = 4096i64;
+pub fixed GpuPageId:NO_PAGE = GpuPageId{ id: 0i64 };
+
+pub func:id_of = int64(int64:slot, int64:turn) pure never fails { pass ((turn << 12i64) | (slot & 4095i64)); };
+pub func:slot_of = int64(int64:id) pure never fails { pass (id & 4095i64); };
+pub func:turn_of = int64(int64:id) pure never fails { pass (id >> 12i64); };
+// For the next thing at the place of one that is gone, whose number is given with a minus.
+pub func:id_after = int64(int64:gone) pure never fails { int64:id = 0i64 - gone; pass (raw id_of(raw slot_of(id), (raw turn_of(id)) + 1i64)); };
+
+// --- Rectangles, in pixels of the target. y goes down
+
+pub fixed int64:COORD_MOST = 16777216i64;       // 262,144 pixels in 64ths: what lies farther out is taken to be there. A number in floating point has it exactly
+pub func:clamp_coord = int64(int64:v) pure never fails { pass (is (v < -COORD_MOST) : -COORD_MOST : (is (v > COORD_MOST) : COORD_MOST : v)); };
+
+// Whole pixels, from x0 to before x1. Empty unless x0 < x1 and y0 < y1.
+#[derive(Copy)]
+pub struct:RectPx = { int64:x0; int64:y0; int64:x1; int64:y1; };
+pub fixed RectPx:NO_PIXELS = RectPx{ x0: 0i64, y0: 0i64, x1: 0i64, y1: 0i64 };
+pub fixed RectPx:ALL_PIXELS = RectPx{ x0: -262144i64, y0: -262144i64, x1: 262144i64, y1: 262144i64 };
+
+pub func:pixels_are_empty = bool(RectPx:r) pure never fails { pass ((r.x0 >= r.x1) || (r.y0 >= r.y1)); };
+pub func:common_pixels = RectPx(RectPx:a, RectPx:b) pure never fails {
+    RectPx:r = RectPx{ x0: is (a.x0 > b.x0) : a.x0 : b.x0, y0: is (a.y0 > b.y0) : a.y0 : b.y0, x1: is (a.x1 < b.x1) : a.x1 : b.x1, y1: is (a.y1 < b.y1) : a.y1 : b.y1 };
+    pass (is (raw pixels_are_empty(r)) : NO_PIXELS : r);
+};
+// The smallest one that has both.
+pub func:joined_pixels = RectPx(RectPx:a, RectPx:b) pure never fails {
+    if (raw pixels_are_empty(a)) { pass b; }
+    if (raw pixels_are_empty(b)) { pass a; }
+    pass RectPx{ x0: is (a.x0 < b.x0) : a.x0 : b.x0, y0: is (a.y0 < b.y0) : a.y0 : b.y0, x1: is (a.x1 > b.x1) : a.x1 : b.x1, y1: is (a.y1 > b.y1) : a.y1 : b.y1 };
+};
+pub func:pixels_are_in = bool(RectPx:a, RectPx:b) pure never fails { pass ((raw pixels_are_empty(a)) || ((a.x0 >= b.x0) && (a.y0 >= b.y0) && (a.x1 <= b.x1) && (a.y1 <= b.y1))); };
+
+// With 6 fractional bits (Q26.6)
+#[derive(Copy)]
+pub struct:RectQ6 = { int64:x0; int64:y0; int64:x1; int64:y1; };
+#[derive(Copy)]
+pub struct:CornersQ6 = { int64:top_left; int64:top_right; int64:bottom_right; int64:bottom_left; };
+pub fixed CornersQ6:NO_CORNERS = CornersQ6{ top_left: 0i64, top_right: 0i64, bottom_right: 0i64, bottom_left: 0i64 };
+#[derive(Copy)]
+pub struct:SidesQ6 = { int64:top; int64:right; int64:bottom; int64:left; };
+pub fixed SidesQ6:NO_SIDES = SidesQ6{ top: 0i64, right: 0i64, bottom: 0i64, left: 0i64 };
+
+// --- Pages: pictures that the caller fills, and that records take their pixels from
+
+#[derive(Copy)]
+pub enum:GpuPageFormat = {
+    R8Unorm;            // coverage of glyphs and outlines
+    LcdBgra8;           // coverage for the three stripes of a pixel, as 0xAARRGGBB; alpha is not looked at
+    Bgra8Premul;        // colours that are multiplied by alpha: pictures, colour glyphs, ramps of gradients
+    SlugCurveRgba16i;   // outlines, and which part of the glyph meets which of them (slug_blob.npk)
+    SlugBandRg16u;
+    Nv12;               // a frame of video: brightness, and colour at half the size. Drawn only through an external image
+    P010;               // the same with 10 bits
+};
+pub func:page_texel_bytes = int64(GpuPageFormat:f) pure never fails {
+    pick (f) {
+        (GpuPageFormat.R8Unorm, GpuPageFormat.Nv12) { pass 1i64; },
+        (GpuPageFormat.P010) { pass 2i64; },
+        (GpuPageFormat.SlugCurveRgba16i) { pass 8i64; },
+        (*) { pass 4i64; }
+    }
+};
+pub func:page_is_video = bool(GpuPageFormat:f) pure never fails { pass ((f == GpuPageFormat.Nv12) || (f == GpuPageFormat.P010)); };
+
+// What a description may refer to just now. `id` is less than 1 for a place that is free: what the one before had, with a minus.
+#[derive(Copy)]
+pub struct:GpuPageInfo = { int64:id; GpuPageFormat:format; int64:width; int64:height; };
+
+// How the colours of a frame of video are meant.
+#[derive(Copy)]
+pub enum:GpuVideoMatrix = { Bt601; Bt709; Bt2020; };
+#[derive(Copy)]
+pub struct:GpuVideoColor = { GpuVideoMatrix:matrix; bool:full_range; bool:center_x; bool:center_y; };     // `center_x`: a pixel of colour is in the middle of two of brightness, and not on the first one
+pub fixed GpuVideoColor:USUAL_VIDEO = GpuVideoColor{ matrix: GpuVideoMatrix.Bt709, full_range: false, center_x: false, center_y: true };
+
+// --- What a device can do, and what a renderer allows
+
+#[derive(Copy)]
+pub enum:GpuApiKind = { Vulkan; };
+
+#[derive(Copy)]
+pub enum:GpuQuality = { Full; NoBlur; };            // NoBlur: a colour instead of what is blurred behind a layer
+
+pub struct:GpuCaps = {
+    GpuApiKind:api;
+    int64:api_version;
+    int64:vendor; int64:device; int64:driver_version;
+    uint8[64]:name; int64:name_len;
+    bool:is_software;               // a device on the CPU: npkrender-fb is faster then
+    int64:max_side;                 // of targets and pages
+    int64:device_bytes;
+    bool:lcd_dual_source;           // glyphs for three stripes are blended for each stripe alone. Else their mean is taken
+    bool:can_present_x11;
+    bool:can_export_dmabuf;
+    bool:same_device_as_display;
+    bool:implicit_sync;
+    bool:present_is_copy;           // the picture goes through the CPU to the X server
+    bool:measures_gpu;
+    bool:validation;                // a layer looks for mistakes of this library
+};
+
+#[derive(Copy)]
+pub struct:GpuLimits = {
+    int64:max_instances;            // records of all kinds in a frame
+    int64:max_batches;
+    int64:max_layers;
+    int64:max_slots;
+    int64:max_pages;
+    int64:max_targets;
+    int64:max_customs;
+    int64:max_frame_bytes;          // records, slots and parameters of a frame together
+};
+pub fixed GpuLimits:DEFAULT_GPU_LIMITS = GpuLimits{ max_instances: 1048576i64, max_batches: 4096i64, max_layers: 64i64, max_slots: 1024i64, max_pages: 1024i64, max_targets: 16i64, max_customs: 64i64,
+                                                    max_frame_bytes: 25165824i64 };
+
+// How long a call may take before the device counts as lost, and how long one waits for the GPU before it says TimedOut.
+#[derive(Copy)]
+pub struct:GpuDeadlines = { int64:start_ms; int64:device_ms; int64:pipeline_ms; int64:call_ms; int64:wait_ms; };
+pub fixed GpuDeadlines:DEFAULT_GPU_DEADLINES = GpuDeadlines{ start_ms: 10000i64, device_ms: 10000i64, pipeline_ms: 30000i64, call_ms: 2000i64, wait_ms: 100i64 };
+
+// --- Frames
+
+#[derive(Copy)]
+pub enum:GpuOutcome = {
+    Ready;              // of a frame that begins: draw it
+    Presented;          // of one that was drawn
+    NoFreeImage;        // the window system has all of them
+    TimedOut;           // the GPU is behind: try again
+    Skipped;            // the window has no pixels just now
+    NeedsResize;        // the window has another size than the target
+    SurfaceLost;        // the window is gone
+};
+pub func:outcome_is_frame = bool(GpuOutcome:o) pure never fails { pass ((o == GpuOutcome.Ready) || (o == GpuOutcome.Presented)); };
+
+// An image to draw to. It has what was drawn `age` frames ago, and something unknown when that is 0.
+#[derive(Copy)]
+pub struct:GpuTargetFrame = { GpuOutcome:outcome; int64:age; int64:width; int64:height; };
+
+#[derive(Copy)]
+pub struct:GpuFrameStats = {
+    int64:check_ns;                 // looking whether the description is good
+    int64:plan_ns;
+    int64:encode_ns;
+    int64:wire_ns;                  // waiting for the device, with everything that it does before it says that the frame is on its way
+    int64:draw_calls;
+    int64:passes;
+    int64:record_bytes;
+    int64:layers;
+    int64:blurs;
+};
+pub fixed GpuFrameStats:NO_STATS = GpuFrameStats{ check_ns: 0i64, plan_ns: 0i64, encode_ns: 0i64, wire_ns: 0i64, draw_calls: 0i64, passes: 0i64, record_bytes: 0i64, layers: 0i64, blurs: 0i64 };
+
+// What a call for a frame gives. `image` is the one of a pool that the host shows now, or -1. `drawn` is what has changed, which can be more than was asked for.
+#[derive(Copy)]
+pub struct:GpuFrameResult = { GpuOutcome:outcome; int64:image; RectPx:drawn; GpuFrameStats:stats; };
+
+// --- Images that a host shows itself: for Wayland and for screens
+
+pub struct:GpuDmaBufConstraints = { int64:fourcc; int64:count; int64[64]:modifiers; };            // what the host can show, from its window system
+pub struct:GpuDmaBufImage = { int64:file; int64:fourcc; int64:modifier; int64:width; int64:height; int64:planes; int64[4]:offset; int64[4]:pitch; };       // the file belongs to the target
+
+// --- How a device is begun, and what is known of its end
+
+pub struct:GpuInitDesc = {
+    string:driver_path;             // of the program that talks to the device: npkvk_drv of npkvulkan
+    string:cache_dir;               // for what the device has compiled, or "": then every start compiles again
+    string:env;                     // lines NAME=value for that program, or "" for those of this one that matter to it
+    int64:display_dev;              // the number of the device that shows the pictures, or 0
+    int64:x11_visual;               // of the windows, or 0 when there are none of an X server
+    int64:restart_seed;             // 0 at first; after a loss gpu_next_seed of the renderer before, so that none of its numbers means anything to this one
+    GpuLimits:limits;
+    GpuDeadlines:deadlines;
+};
+pub func:gpu_init_desc = GpuInitDesc(string:driver_path) never fails {
+    pass GpuInitDesc{ driver_path: string_concat(driver_path, ""), cache_dir: "", env: "", display_dev: 0i64, x11_visual: 0i64, restart_seed: 0i64, limits: DEFAULT_GPU_LIMITS, deadlines: DEFAULT_GPU_DEADLINES };
+};
+
+// Beginning goes step by step, because a step can take long and a caller may want to draw with something else in between.
+#[derive(Copy)]
+pub struct:GpuProgress = { bool:ready; int64:done; int64:total; int64:step_ns; };
+
+#[derive(Copy)]
+pub enum:GpuFaultKind = {
+    None;
+    Crashed;            // the driver
+    Hung;               // it, or the GPU
+    DeviceLost;         // the GPU says so
+    Nonsense;           // an answer that can't be true
+    Failed;             // no memory for a frame, or something that should always work
+};
+
+// Numbers of the device's side, since the beginning.
+#[derive(Copy)]
+pub struct:GpuCounters = { int64:errors; int64:warnings; int64:pipelines; int64:sets; int64:memories; int64:things; int64:calls; };

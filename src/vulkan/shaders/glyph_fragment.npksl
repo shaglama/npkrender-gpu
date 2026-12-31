@@ -1,0 +1,15 @@
+import base::{Placed, pixel, local, colour_of, light_of, clip_cover, draw, LINEAR, THREE};
+import glyph_record::{records, page_at, in_two};
+
+// A glyph with one number for each pixel. Of three it is their mean in linear light, which is what cannot blend stripes alone, and the green one where stripes make no sense.
+@fragment
+fn main(in: Placed) -> @location(0) vec4<f32> {
+    let r = records.list[in.record];
+    let taken = page_at(local(in) - vec2<f32>(r.at), in_two(r.texel), in_two(r.size), in.whole != 0u);
+    let linear = (draw.flags & LINEAR) != 0u;
+    let three = select(taken.g, (taken.r + taken.g + taken.b) / 3.0, linear);
+    let cover = select(taken.r, three, (draw.flags & THREE) != 0u);
+    let ink = colour_of(r.color);
+    let a = ink.a * cover * clip_cover(pixel(in.position)) * in.opacity;
+    return vec4<f32>(select(ink.rgb, light_of(ink.rgb), linear) * a, a);
+}

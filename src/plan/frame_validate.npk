@@ -1,0 +1,286 @@
+mod:frame_validate;
+
+// Whether a description makes sense, before anything is done with it: all of it is drawn, or nothing. What is wrong with it is a mistake of the caller, and not of the device.
+use "../contracts/gpu_types.npk".*;
+use "../contracts/gpu_records.npk".*;
+use "../contracts/slug_blob.npk".*;
+
+#[derive(Copy)]
+pub enum:GpuRefusal = {
+    None;
+    TooManyLayers; TooManyBatches; TooManyRecords; TooManySlots; TooManyBytes;
+    NoLayer;                    // not even the target itself
+    BadParent;                  // of a layer: it has to come before it
+    TooDeep;                    // layers in layers
+    BadOpacity; BadSigma;
+    BadRect;                    // of a layer, a scissor or a clip, too far out
+    BadLayer;                   // of a batch
+    BadRange;                   // of a batch: beyond the end of its records
+    BadSlot; BadDepth;          // of a record
+    BadPage;                    // that isn't there any more
+    WrongFormat;                // of a page, for what the batch does with it
+    OutsidePage;                // the texels of a record
+    BadPaint;                   // a gradient whose ramp isn't in the page
+    BadOutline;                 // the bands of a curve
+    BadExternal; BadCustom; BadParams;
+    BadChild;                   // a layer that isn't one of this one, or that is put somewhere twice
+    MaskOfTarget;               // only layers have masks
+    BadList;                    // words that make no whole record
+};
+
+#[derive(Copy)]
+pub struct:GpuVerdict = { GpuRefusal:why; int64:index; };       // `index`: of the layer, batch or record
+
+#[derive(Copy)]
+pub struct:GpuCustomInfo = { int64:id; int64:params_bytes; };
+// What is there just now, by the slots of the ids.
+pub struct:GpuTables = { List<GpuPageInfo>:pages; List<int64>:externals; List<GpuCustomInfo>:customs; };
+pub func:no_tables = GpuTables() never fails {
+    pass GpuTables{ pages: raw list_init::<GpuPageInfo>(16i64), externals: raw list_init::<int64>(4i64), customs: raw list_init::<GpuCustomInfo>(4i64) };
+};
+
+pub fixed int64:MOST_DEPTH = 8i64;
+pub fixed int64:SIGMA_MOST = 16384i64;          // 256 pixels
+
+func:good = GpuVerdict() pure never fails { pass GpuVerdict{ why: GpuRefusal.None, index: 0i64 }; };
+func:bad = GpuVerdict(GpuRefusal:why, int64:index) pure never fails { pass GpuVerdict{ why: why, index: index }; };
+
+func:near = bool(int64:v) pure never fails { pass ((v >= -262144i64) && (v <= 262144i64)); };
+func:rect_is_near = bool(RectPx:r) pure never fails { pass ((raw near(r.x0)) && (raw near(r.y0)) && (raw near(r.x1)) && (raw near(r.y1))); };
+
+// The page with this number, or one whose number is 0.
+pub func:page_of = GpuPageInfo(GpuTables->:t, int64:id) never fails {
+    int64:slot = raw slot_of(id);
+    if ((id > 0i64) && (slot < t.pages.count)) { GpuPageInfo:p = t.pages[slot]; if (p.id == id) { pass p; } }
+    pass GpuPageInfo{ id: 0i64, format: GpuPageFormat.R8Unorm, width: 0i64, height: 0i64 };
+};
+
+func:low16 = int64(uint32:w) pure never fails { pass ((w & 65535u32) => int64); };
+func:high16 = int64(uint32:w) pure never fails { pass ((w >> 16u32) => int64); };
+func:signed = int64(uint32:w) pure never fails { int64:v = w => int64; pass (is (v >= 2147483648i64) : v - 4294967296i64 : v); };
+
+// Every record of one kind: its slot, and its place in the order.
+pub func:check_records = GpuVerdict(fixed uint32[]:w, int64:size, int64:z_at, int64:slots) never fails {
+    if (w.len % size != 0i64) { pass (raw bad(GpuRefusal.BadList, w.len)); }
+    int64:n = w.len / size;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        int64:at = size * i + z_at;
+        if ((w[at] => int64) > Z_MOST) { pass (raw bad(GpuRefusal.BadDepth, i)); }
+        if (((w[at + 1i64] => int64) & SLOT_BITS) >= slots) { pass (raw bad(GpuRefusal.BadSlot, i)); }
+        i = i + 1i64;
+    }
+    pass (raw good());
+};
+
+func:ramp_is_there = bool(GpuPageInfo:p, uint32:bits, uint32:ramp) never fails {
+    if ((((bits => int64) >> PAINT_SHIFT) & 3i64) == 0i64) { pass true; }
+    pass ((p.id != 0i64) && (p.format == GpuPageFormat.Bgra8Premul) && ((raw low16(ramp)) + RAMP_ENTRIES <= p.width) && ((raw high16(ramp)) < p.height));
+};
+
+func:is_format = GpuRefusal(GpuPageInfo:p, GpuPageFormat:one, GpuPageFormat:other) pure never fails {
+    if (p.id == 0i64) { pass GpuRefusal.BadPage; }
+    pass (is ((p.format == one) || (p.format == other)) : GpuRefusal.None : GpuRefusal.WrongFormat);
+};
+// Whether the pages of a batch are there, and of the right kind.
+func:pages_are_right = GpuRefusal(GpuBatchKind:k, GpuPageInfo:one, GpuPageInfo:two) pure never fails {
+    pick (k) {
+        (GpuBatchKind.Glyph) { pass raw is_format(one, GpuPageFormat.R8Unorm, GpuPageFormat.LcdBgra8); },
+        (GpuBatchKind.Sprite) { pass raw is_format(one, GpuPageFormat.Bgra8Premul, GpuPageFormat.Bgra8Premul); },
+        (GpuBatchKind.Path, GpuBatchKind.PathMask) { pass raw is_format(two, GpuPageFormat.R8Unorm, GpuPageFormat.R8Unorm); },
+        (GpuBatchKind.Slug) {
+            GpuRefusal:r = raw is_format(one, GpuPageFormat.SlugCurveRgba16i, GpuPageFormat.SlugCurveRgba16i);
+            pass (is ((r == GpuRefusal.None) || (two.id == 0i64)) : raw is_format(two, GpuPageFormat.SlugBandRg16u, GpuPageFormat.SlugBandRg16u) : r);
+        },
+        (*) { pass GpuRefusal.None; }
+    }
+};
+func:part_is_in = bool(uint32:from, uint32:size, GpuPageInfo:p) pure never fails { pass (((raw low16(from)) + (raw low16(size)) <= p.width) && ((raw high16(from)) + (raw high16(size)) <= p.height)); };
+
+// What one record takes from these pages. `w` are its words.
+func:check_texels = GpuRefusal(GpuBatchKind:k, fixed uint32[]:w, GpuPageInfo:one, GpuPageInfo:two) never fails {
+    if (w.len < GLYPH_WORDS) { pass GpuRefusal.None; }
+    if (k == GpuBatchKind.Glyph) { pass (is (raw part_is_in(w[2i64], w[3i64], one)) : GpuRefusal.None : GpuRefusal.OutsidePage); }
+    if (w.len < SPRITE_WORDS) { pass GpuRefusal.None; }
+    if (k == GpuBatchKind.Sprite) {
+        int64:x0 = raw signed(w[4i64]);
+        int64:y0 = raw signed(w[5i64]);
+        int64:x1 = raw signed(w[6i64]);
+        int64:y1 = raw signed(w[7i64]);
+        int64:right = one.width * 65536i64;
+        int64:bottom = one.height * 65536i64;
+        bool:in_x = ((x0 >= 0i64) && (x1 >= 0i64) && (x0 <= right) && (x1 <= right));
+        pass (is (in_x && (y0 >= 0i64) && (y1 >= 0i64) && (y0 <= bottom) && (y1 <= bottom)) : GpuRefusal.None : GpuRefusal.OutsidePage);
+    }
+    if (w.len < PATH_WORDS) { pass GpuRefusal.None; }
+    if ((k == GpuBatchKind.Path) || (k == GpuBatchKind.PathMask)) {
+        if (!(raw part_is_in(w[2i64], w[3i64], two))) { pass GpuRefusal.OutsidePage; }
+        pass (is ((k == GpuBatchKind.PathMask) || (raw ramp_is_there(one, w[6i64], w[7i64]))) : GpuRefusal.None : GpuRefusal.BadPaint);
+    }
+    if (k == GpuBatchKind.Slug) {
+        int64:x = raw low16(w[11i64]);
+        int64:y = raw high16(w[11i64]);
+        bool:right = ((x >= 1i64) && (y >= 1i64) && (x <= SLUG_MOST_BANDS) && (y <= SLUG_MOST_BANDS));
+        bool:there = (((w[10i64] => int64) + x + y <= two.width * two.height) && ((w[12i64] => int64) < one.width * one.height));
+        pass (is (right && there) : GpuRefusal.None : GpuRefusal.BadOutline);
+    }
+    if (w.len < RRECT_WORDS) { pass GpuRefusal.None; }
+    if (k == GpuBatchKind.RRect) { pass (is (raw ramp_is_there(one, w[15i64], w[16i64])) : GpuRefusal.None : GpuRefusal.BadPaint); }
+    pass GpuRefusal.None;
+};
+// The records [first...first + count] of a list, each of `size` words.
+pub func:check_batch = GpuVerdict(GpuBatchKind:k, fixed uint32[]:w, int64:size, int64:first, int64:count, GpuPageInfo:one, GpuPageInfo:two) never fails {
+    int64:n = w.len / size;
+    int64:i = first;
+    while ((i < first + count) && (i < n)) decreases (n - i) {
+        GpuRefusal:r = raw check_texels(k, w[(size * i)...((size * i) + size)], one, two);
+        if (r != GpuRefusal.None) { pass (raw bad(r, i)); }
+        i = i + 1i64;
+    }
+    pass (raw good());
+};
+
+func:check_pages = GpuVerdict(GpuFrameDesc->:d, GpuTables->:t, GpuBatch:b, int64:index) never fails {
+    if (b.kind == GpuBatchKind.External) {
+        int64:slot = raw slot_of(b.external);
+        if ((b.external < 1i64) || (slot >= t.externals.count)) { pass (raw bad(GpuRefusal.BadExternal, index)); }
+        pass (is (t.externals[slot] == b.external) : raw good() : raw bad(GpuRefusal.BadExternal, index));
+    }
+    GpuPageInfo:one = raw page_of(t, b.page_a);
+    GpuPageInfo:two = raw page_of(t, b.page_b);
+    GpuRefusal:r = raw pages_are_right(b.kind, one, two);
+    if (r != GpuRefusal.None) { pass (raw bad(r, index)); }
+    pick (b.kind) {
+        (GpuBatchKind.RRect) { pass raw check_batch(b.kind, d.rrects[0i64...d.rrects.count], RRECT_WORDS, b.first, b.count, one, two); },
+        (GpuBatchKind.Glyph) { pass raw check_batch(b.kind, d.glyphs[0i64...d.glyphs.count], GLYPH_WORDS, b.first, b.count, one, two); },
+        (GpuBatchKind.Sprite) { pass raw check_batch(b.kind, d.sprites[0i64...d.sprites.count], SPRITE_WORDS, b.first, b.count, one, two); },
+        (GpuBatchKind.Path, GpuBatchKind.PathMask) { pass raw check_batch(b.kind, d.paths[0i64...d.paths.count], PATH_WORDS, b.first, b.count, one, two); },
+        (GpuBatchKind.Slug) { pass raw check_batch(b.kind, d.slugs[0i64...d.slugs.count], SLUG_WORDS, b.first, b.count, one, two); },
+        (*) { pass raw good(); }
+    }
+};
+
+func:check_customs = GpuVerdict(GpuFrameDesc->:d, GpuTables->:t, GpuBatch:b, int64:index) never fails {
+    int64:slot = raw slot_of(b.custom);
+    if ((b.custom < 1i64) || (slot >= t.customs.count)) { pass (raw bad(GpuRefusal.BadCustom, index)); }
+    GpuCustomInfo:c = t.customs[slot];
+    if ((c.id != b.custom) || (b.clipped)) { pass (raw bad(GpuRefusal.BadCustom, index)); }
+    int64:i = b.first;
+    while (i < b.first + b.count) decreases (b.first + b.count - i) {
+        GpuCustom:r = d.customs[i];
+        if (!(raw rect_is_near(r.box))) { pass (raw bad(GpuRefusal.BadRect, i)); }
+        if ((raw pixels_are_empty(r.box)) || (r.box.x1 - r.box.x0 > 8192i64) || (r.box.y1 - r.box.y0 > 8192i64) || (r.box.x0 < -32768i64) || (r.box.y0 < -32768i64)) { pass (raw bad(GpuRefusal.BadRect, i)); }
+        if ((r.z < 0i64) || (r.z > Z_MOST)) { pass (raw bad(GpuRefusal.BadDepth, i)); }
+        if ((r.params_bytes != c.params_bytes) || (r.params_at < 0i64) || ((r.params_at & 3i64) != 0i64) || (r.params_at > d.params.count - r.params_bytes)) { pass (raw bad(GpuRefusal.BadParams, i)); }
+        i = i + 1i64;
+    }
+    pass (raw good());
+};
+
+func:records_of = int64(GpuFrameDesc->:d, GpuBatchKind:k) never fails {
+    pick (k) {
+        (GpuBatchKind.Opaque) { pass (d.opaques.count / OPAQUE_WORDS); },
+        (GpuBatchKind.RRect) { pass (d.rrects.count / RRECT_WORDS); },
+        (GpuBatchKind.Shadow) { pass (d.shadows.count / SHADOW_WORDS); },
+        (GpuBatchKind.Glyph) { pass (d.glyphs.count / GLYPH_WORDS); },
+        (GpuBatchKind.Sprite, GpuBatchKind.External) { pass (d.sprites.count / SPRITE_WORDS); },
+        (GpuBatchKind.Path, GpuBatchKind.PathMask) { pass (d.paths.count / PATH_WORDS); },
+        (GpuBatchKind.Slug) { pass (d.slugs.count / SLUG_WORDS); },
+        (GpuBatchKind.Custom) { pass d.customs.count; },
+        (*) { pass 0i64; }
+    }
+};
+
+pub func:frame_bytes = int64(GpuFrameDesc->:d) never fails {
+    int64:words = d.slots.count + d.opaques.count + d.rrects.count + d.shadows.count + d.glyphs.count + d.sprites.count + d.paths.count + d.slugs.count;
+    pass ((4i64 * words) + d.params.count);
+};
+
+// The first thing that is wrong, or None. `limits` has to be one that limits_are_good takes.
+pub func:validate_frame_desc = GpuVerdict(GpuFrameDesc->:d, GpuLimits:limits, GpuTables->:t) never fails {
+    int64:layers = d.layers.count;
+    int64:batches = d.batches.count;
+    if (layers < 1i64) { pass (raw bad(GpuRefusal.NoLayer, 0i64)); }
+    if (layers > limits.max_layers) { pass (raw bad(GpuRefusal.TooManyLayers, layers)); }
+    if (batches > limits.max_batches) { pass (raw bad(GpuRefusal.TooManyBatches, batches)); }
+    if (d.slots.count % SLOT_WORDS != 0i64) { pass (raw bad(GpuRefusal.BadList, d.slots.count)); }
+    int64:slots = d.slots.count / SLOT_WORDS;
+    if (slots > limits.max_slots) { pass (raw bad(GpuRefusal.TooManySlots, slots)); }
+    if (!(raw rect_is_near(d.repaint))) { pass (raw bad(GpuRefusal.BadRect, 0i64)); }
+    int64:records = d.customs.count + (d.opaques.count / OPAQUE_WORDS) + (d.rrects.count / RRECT_WORDS) + (d.shadows.count / SHADOW_WORDS) + (d.glyphs.count / GLYPH_WORDS) + (d.sprites.count / SPRITE_WORDS)
+                    + (d.paths.count / PATH_WORDS) + (d.slugs.count / SLUG_WORDS);
+    if (records > limits.max_instances) { pass (raw bad(GpuRefusal.TooManyRecords, records)); }
+    int64:bytes = raw frame_bytes(d);
+    if (bytes > limits.max_frame_bytes) { pass (raw bad(GpuRefusal.TooManyBytes, bytes)); }
+
+    int64[64]:depth = [];
+    uint64:placed = 0u64;               // the layers that a batch has put somewhere
+    int64:i = 0i64;
+    while (i < layers) decreases (layers - i) {
+        GpuLayer:l = d.layers[i];
+        if (!(raw rect_is_near(l.bounds))) { pass (raw bad(GpuRefusal.BadRect, i)); }
+        if (i > 0i64) {
+            if ((l.parent < 0i64) || (l.parent >= i)) { pass (raw bad(GpuRefusal.BadParent, i)); }
+            int64:deep = depth[l.parent & 63i64] + 1i64;
+            if (deep > MOST_DEPTH) { pass (raw bad(GpuRefusal.TooDeep, i)); }
+            depth[i & 63i64] = deep;
+            if ((l.opacity < 0i64) || (l.opacity > 255i64)) { pass (raw bad(GpuRefusal.BadOpacity, i)); }
+            if ((l.sigma < 0i64) || (l.sigma > SIGMA_MOST)) { pass (raw bad(GpuRefusal.BadSigma, i)); }
+        }
+        i = i + 1i64;
+    }
+
+    GpuVerdict[7]:v = [raw check_records(d.opaques[0i64...d.opaques.count], OPAQUE_WORDS, 5i64, slots), raw check_records(d.rrects[0i64...d.rrects.count], RRECT_WORDS, 14i64, slots),
+                       raw check_records(d.shadows[0i64...d.shadows.count], SHADOW_WORDS, 13i64, slots), raw check_records(d.glyphs[0i64...d.glyphs.count], GLYPH_WORDS, 5i64, slots),
+                       raw check_records(d.sprites[0i64...d.sprites.count], SPRITE_WORDS, 13i64, slots), raw check_records(d.paths[0i64...d.paths.count], PATH_WORDS, 5i64, slots),
+                       raw check_records(d.slugs[0i64...d.slugs.count], SLUG_WORDS, 14i64, slots)];
+    i = 0i64;
+    while (i < 7i64) decreases (7i64 - i) { if (v[i].why != GpuRefusal.None) { pass v[i]; } i = i + 1i64; }
+
+    i = 0i64;
+    while (i < batches) decreases (batches - i) {
+        GpuBatch:b = d.batches[i];
+        if ((b.layer < 0i64) || (b.layer >= layers)) { pass (raw bad(GpuRefusal.BadLayer, i)); }
+        if (!(raw rect_is_near(b.scissor))) { pass (raw bad(GpuRefusal.BadRect, i)); }
+        if ((b.kind == GpuBatchKind.Layer) || (b.kind == GpuBatchKind.LayerMask)) {
+            if ((b.child < 1i64) || (b.child >= layers)) { pass (raw bad(GpuRefusal.BadChild, i)); }
+            uint64:bit = 1u64 << ((b.child & 63i64) =>! uint64);
+            if ((d.layers[b.child].parent != b.layer) || ((placed & bit) != 0u64)) { pass (raw bad(GpuRefusal.BadChild, i)); }
+            placed = placed | bit;
+            if ((b.z < 0i64) || (b.z > Z_MOST)) { pass (raw bad(GpuRefusal.BadDepth, i)); }
+        }
+        else {
+            int64:n = raw records_of(d, b.kind);
+            if ((b.first < 0i64) || (b.count < 0i64) || (b.first > n) || (b.count > n - b.first)) { pass (raw bad(GpuRefusal.BadRange, i)); }
+            if ((b.kind == GpuBatchKind.PathMask) && (b.count != 1i64)) { pass (raw bad(GpuRefusal.BadRange, i)); }
+            GpuVerdict:p = is (b.kind == GpuBatchKind.Custom) : raw check_customs(d, t, b, i) : raw check_pages(d, t, b, i);
+            if (p.why != GpuRefusal.None) { pass p; }
+        }
+        if (((b.kind == GpuBatchKind.LayerMask) || (b.kind == GpuBatchKind.PathMask)) && (b.layer == 0i64)) { pass (raw bad(GpuRefusal.MaskOfTarget, i)); }
+        i = i + 1i64;
+    }
+    pass (raw good());
+};
+
+// What can be promised: the shaders have ten bits for a slot, and this module 64 for layers.
+pub func:limits_are_good = bool(GpuLimits:l) pure never fails {
+    pass ((l.max_instances >= 1i64) && (l.max_instances <= 16777216i64) && (l.max_batches >= 1i64) && (l.max_batches <= 65536i64) && (l.max_layers >= 1i64) && (l.max_layers <= 64i64) && (l.max_slots >= 1i64)
+          && (l.max_slots <= 1024i64) && (l.max_pages >= 1i64) && (l.max_pages <= 4096i64) && (l.max_targets >= 1i64) && (l.max_targets <= 16i64) && (l.max_customs >= 1i64) && (l.max_customs <= 4096i64)
+          && (l.max_frame_bytes >= 4096i64) && (l.max_frame_bytes <= 67108864i64));
+};
+
+// In words, for a log.
+pub func:refusal_text = string(GpuRefusal:r) never fails {
+    pick (r) {
+        (GpuRefusal.None) { pass "nothing is wrong"; },
+        (GpuRefusal.TooManyLayers) { pass "too many layers"; }, (GpuRefusal.TooManyBatches) { pass "too many batches"; }, (GpuRefusal.TooManyRecords) { pass "too many records"; },
+        (GpuRefusal.TooManySlots) { pass "too many slots"; }, (GpuRefusal.TooManyBytes) { pass "too many bytes for a frame"; }, (GpuRefusal.NoLayer) { pass "no layer for the target"; },
+        (GpuRefusal.BadParent) { pass "a layer whose parent doesn't come before it"; }, (GpuRefusal.TooDeep) { pass "too many layers in layers"; }, (GpuRefusal.BadOpacity) { pass "an opacity beyond 0 to 255"; },
+        (GpuRefusal.BadSigma) { pass "a blur beyond 0 to 256 pixels"; }, (GpuRefusal.BadRect) { pass "a rectangle that is empty or too far out"; }, (GpuRefusal.BadLayer) { pass "a batch of no layer"; },
+        (GpuRefusal.BadRange) { pass "a batch beyond the end of its records"; }, (GpuRefusal.BadSlot) { pass "a record with a slot that isn't there"; }, (GpuRefusal.BadDepth) { pass "a z beyond 0 to 16777214"; },
+        (GpuRefusal.BadPage) { pass "a page that isn't there"; }, (GpuRefusal.WrongFormat) { pass "a page of another format"; }, (GpuRefusal.OutsidePage) { pass "texels outside of a page"; },
+        (GpuRefusal.BadPaint) { pass "a ramp that isn't in the page"; }, (GpuRefusal.BadOutline) { pass "an outline that isn't in its pages"; }, (GpuRefusal.BadExternal) { pass "an external image that isn't there"; },
+        (GpuRefusal.BadCustom) { pass "a custom pipeline that isn't there, or a clip that it can't have"; }, (GpuRefusal.BadParams) { pass "parameters that aren't those of the shader"; },
+        (GpuRefusal.BadChild) { pass "a layer that isn't one of this one, or that is there twice"; }, (GpuRefusal.MaskOfTarget) { pass "a mask of the target itself"; }, (GpuRefusal.BadList) { pass "half a record"; }
+    }
+};

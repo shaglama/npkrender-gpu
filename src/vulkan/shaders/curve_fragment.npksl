@@ -1,0 +1,17 @@
+import base::{draw, pixel};
+import picture::{taken};
+
+// A Gaussian curve in one direction: across when `how` is 0. `c.x` is how many texels it goes to each side, `c.y` one over twice its variance.
+@fragment
+fn main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+    let at = vec2<i32>(floor(pixel(position)));
+    let way = select(vec2<i32>(0, 1), vec2<i32>(1, 0), draw.how == 0u);
+    var sum = taken(at);
+    var all = 1.0;
+    @max_trips(48) for (var k = 1; k <= i32(draw.c.x); k++) {
+        let weight = exp(-f32(k * k) * draw.c.y);
+        sum += (taken(at + way * k) + taken(at - way * k)) * weight;
+        all += 2.0 * weight;
+    }
+    return sum / all;
+}

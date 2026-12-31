@@ -1,0 +1,66 @@
+import base::{draw, pixel, clip_cover};
+@group(2) @binding(2) var layer: texture_2d<f32>;
+@group(2) @binding(3) var under: texture_2d<f32>;
+
+// A layer whose colours are mixed with those behind it, as in CSS Compositing 1. `how` is the mode, in the order of GpuBlend. `a.zw` is the first pixel of the copy of what is behind.
+fn luminosity(c: vec3<f32>) -> f32 { return dot(c, vec3<f32>(0.3, 0.59, 0.11)); }
+fn least(c: vec3<f32>) -> f32 { return min(c.r, min(c.g, c.b)); }
+fn most(c: vec3<f32>) -> f32 { return max(c.r, max(c.g, c.b)); }
+fn with_luminosity(c: vec3<f32>, l: f32) -> vec3<f32> {
+    var v = c + (l - luminosity(c));
+    let m = luminosity(v);
+    let n = least(v);
+    let x = most(v);
+    if n < 0.0 { v = m + (v - m) * m / (m - n); }
+    if x > 1.0 { v = m + (v - m) * (1.0 - m) / (x - m); }
+    return v;
+}
+fn with_saturation(c: vec3<f32>, s: f32) -> vec3<f32> {
+    let n = least(c);
+    let w = most(c) - n;
+    if w <= 0.0 { return vec3<f32>(0.0); }
+    return (c - n) * s / w;
+}
+fn hard(a: vec3<f32>, b: vec3<f32>) -> vec3<f32> { return select(1.0 - 2.0 * (1.0 - a) * (1.0 - b), 2.0 * a * b, a <= vec3<f32>(0.5)); }
+
+// A colour divided by an equal alpha may come out a little less than 1. The next colour below it is 0.996.
+const FULL = 0.9999;
+
+fn mixed(mode: u32, b: vec3<f32>, s: vec3<f32>) -> vec3<f32> {
+    switch mode {
+        case 1u: { return b * s; }
+        case 2u: { return b + s - b * s; }
+        case 3u: { return hard(b, s); }
+        case 4u: { return min(b, s); }
+        case 5u: { return max(b, s); }
+        case 6u: { return select(select(min(vec3<f32>(1.0), b / max(1.0 - s, vec3<f32>(0.0000001))), vec3<f32>(1.0), s >= vec3<f32>(FULL)), vec3<f32>(0.0), b <= vec3<f32>(0.0)); }
+        case 7u: { return select(select(1.0 - min(vec3<f32>(1.0), (1.0 - b) / max(s, vec3<f32>(0.0000001))), vec3<f32>(0.0), s <= vec3<f32>(0.0)), vec3<f32>(1.0), b >= vec3<f32>(FULL)); }
+        case 8u: { return hard(s, b); }
+        case 9u: {
+            let d = select(sqrt(b), ((16.0 * b - 12.0) * b + 4.0) * b, b <= vec3<f32>(0.25));
+            return select(b + (2.0 * s - 1.0) * (d - b), b - (1.0 - 2.0 * s) * b * (1.0 - b), s <= vec3<f32>(0.5));
+        }
+        case 10u: { return abs(b - s); }
+        case 11u: { return b + s - 2.0 * b * s; }
+        case 12u: { return with_luminosity(with_saturation(s, most(b) - least(b)), luminosity(b)); }
+        case 13u: { return with_luminosity(with_saturation(b, most(s) - least(s)), luminosity(b)); }
+        case 14u: { return with_luminosity(s, luminosity(b)); }
+        case 15u: { return with_luminosity(b, luminosity(s)); }
+        default: { return s; }
+    }
+}
+
+@fragment
+fn main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+    let p = pixel(position);
+    let s = textureLoad(layer, vec2<i32>(floor(p - draw.a.xy)), 0) * draw.opacity;
+    let b = textureLoad(under, vec2<i32>(floor(p - draw.a.zw)), 0);
+    var sum = vec4<f32>(0.0);
+    if draw.how == 16u { sum = min(b + s, vec4<f32>(1.0)); }
+    else {
+        let one = select(b.rgb / b.a, vec3<f32>(0.0), b.a <= 0.0);
+        let two = select(s.rgb / s.a, vec3<f32>(0.0), s.a <= 0.0);
+        sum = vec4<f32>(s.rgb * (1.0 - b.a) + b.rgb * (1.0 - s.a) + s.a * b.a * mixed(draw.how, one, two), s.a + b.a - s.a * b.a);
+    }
+    return mix(b, saturate(sum), clip_cover(p));
+}

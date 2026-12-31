@@ -1,0 +1,14 @@
+struct Shadow { box: vec4<i32>, radii: vec4<i32>, moved: vec2<i32>, spread: i32, sigma: i32, color: u32, z: u32, bits: u32, };
+struct Shadows { list: array<Shadow>, };
+@group(2) @binding(0) var<storage, read> records: Shadows;
+
+const INSET = 16384u;
+// The rectangle whose shadow it is, larger by the spread and where the shadow falls.
+fn thrown(r: Shadow) -> vec4<i32> {
+    let more = select(r.spread, -r.spread, (r.bits & INSET) != 0u);
+    return vec4<i32>(r.box.xy + r.moved - vec2<i32>(more), r.box.zw + r.moved + vec2<i32>(more));
+}
+fn thrown_radii(r: Shadow) -> vec4<i32> {
+    let more = select(r.spread, -r.spread, (r.bits & INSET) != 0u);
+    return select(vec4<i32>(0), r.radii + vec4<i32>(more), r.radii > vec4<i32>(0));
+}

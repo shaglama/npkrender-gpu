@@ -1,0 +1,8 @@
+import base::{Placed, place, boxed};
+import sprite_record::{records};
+
+@vertex
+fn main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> Placed {
+    let r = records.list[instance];
+    return place(vertex, boxed(r.box), r.z, r.bits & 1023u, instance);
+}

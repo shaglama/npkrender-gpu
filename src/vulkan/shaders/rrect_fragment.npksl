@@ -1,0 +1,33 @@
+import base::{Placed, pixel, local, colour_of, fitting, boxed, edge_distance, covered, clip_cover};
+import paint::{ramp_texel};
+import rrect_record::{records};
+@group(2) @binding(2) var ramps: texture_2d<f32>;
+
+// A border is what is between the edge and a smaller rectangle, whose corners are ellipses where the sides are not equally wide.
+@fragment
+fn main(in: Placed) -> @location(0) vec4<f32> {
+    let r = records.list[in.record];
+    let p = local(in);
+    let box = boxed(r.box);
+    let radii = fitting(r.box, r.radii);
+    var color = colour_of(r.fill);
+    if ((r.bits >> 10u) & 3u) != 0u {
+        let i = ramp_texel(p, r.bits, r.matrix, r.focal);
+        color = textureLoad(ramps, vec2<i32>(i32(r.ramp & 65535u) + max(i, 0), i32(r.ramp >> 16u)), 0);
+        if i < 0 { color = vec4<f32>(0.0); }
+    }
+    if r.border_color != 0u && (r.border.x > 0 || r.border.y > 0 || r.border.z > 0 || r.border.w > 0) {
+        let side = vec4<f32>(max(r.border, vec4<i32>(0))) / 64.0;               // top, right, bottom, left
+        let inner = vec4<f32>(box.x + side.w, box.y + side.x, box.z - side.y, box.w - side.z);
+        var inside = 0.0;
+        if inner.x < inner.z && inner.y < inner.w {
+            let across = max(radii - side.wyyw, vec4<f32>(0.0));
+            let along = max(radii - side.xxzz, vec4<f32>(0.0));
+            inside = covered(edge_distance(p, inner, across, along) * in.scale);
+        }
+        let line = colour_of(r.border_color);
+        color = mix(line + color * (1.0 - line.a), color, inside);
+    }
+    let cover = covered(edge_distance(p, box, radii, radii) * in.scale) * clip_cover(pixel(in.position));
+    return color * (cover * in.opacity);
+}

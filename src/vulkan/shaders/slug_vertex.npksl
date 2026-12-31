@@ -1,0 +1,16 @@
+import base::{Placed, place_by, slots};
+import slug_record::{records};
+
+// First the outline's own matrix, and then that of the slot.
+@vertex
+fn main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> Placed {
+    let r = records.list[instance];
+    let s = slots.list[r.bits & 1023u];
+    let m = r.matrix;
+    let both = vec4<f32>(s.xx * m.x + s.yx * m.y, s.xy * m.x + s.yy * m.y, s.xx * m.z + s.yx * m.w, s.xy * m.z + s.yy * m.w);
+    let moved = vec2<f32>(s.xx * r.moved.x + s.yx * r.moved.y + s.dx, s.xy * r.moved.x + s.yy * r.moved.y + s.dy);
+    // One goes half as far beyond an edge as the pixel is wide in the outline's own directions: more than half of its side when it is turned
+    let per = max(abs(both.x * both.w - both.y * both.z), 0.000001);
+    let margin = 0.5 * vec2<f32>(abs(both.w) + abs(both.z), abs(both.y) + abs(both.x)) / per;
+    return place_by(vertex, vec4<f32>(r.box), margin, r.z, both, moved, s.opacity, instance, 0u);
+}

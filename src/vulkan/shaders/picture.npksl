@@ -1,0 +1,17 @@
+// The picture that a step of the blur reads. `a.xy` is what its first texel is called, and `b` the part of it that is known: outside of that nothing is. When `a.zw` is not 0 it is a target of this
+// size, and beyond its edges there is the mirror image of what is in it.
+import base::{draw};
+@group(2) @binding(2) var picture: texture_2d<f32>;
+
+fn mirrored(i: i32, n: i32) -> i32 {
+    if n <= 0 { return i; }
+    let turn = 2 * n;
+    let m = ((i % turn) + turn) % turn;
+    return select(m, turn - 1 - m, m >= n);
+}
+fn taken(i: vec2<i32>) -> vec4<f32> {
+    let q = vec2<i32>(mirrored(i.x, i32(draw.a.z)), mirrored(i.y, i32(draw.a.w)));
+    let known = vec4<i32>(draw.b);
+    if q.x < known.x || q.y < known.y || q.x >= known.z || q.y >= known.w { return vec4<f32>(0.0); }
+    return textureLoad(picture, q - vec2<i32>(draw.a.xy), 0);
+}

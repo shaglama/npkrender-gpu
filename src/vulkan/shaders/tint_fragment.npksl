@@ -1,0 +1,5 @@
+import base::{draw, pixel, clip_cover, colour_of};
+
+// One colour instead of a blur.
+@fragment
+fn main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> { return colour_of(draw.how) * (draw.opacity * clip_cover(pixel(position))); }

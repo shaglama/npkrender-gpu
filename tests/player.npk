@@ -1,0 +1,369 @@
+mod:player;
+
+// Plays a script of calls that tests/player.py writes: for each its number and what it needs, in whole numbers of 64 bits, and for each an answer as tests/batch.npk has them. The first number of an
+// answer is 0, or what went wrong. Arguments: the driver, the script, its environment, a directory for what is compiled, the visual of
+// windows.
+use "../../npkvulkan/src/api/npkvulkan_api.npk".{begin_cmd, put};
+use "../../npkvulkan/src/contracts/wire_opcodes.npk".{OP_FAULT};
+use "../src/api/gpu_renderer.npk".*;
+use "./batch.npk".*;
+use "./desc.npk".*;
+use "./words.npk".*;
+
+fixed int64:SYS_KILL = 62i64;
+
+struct:Things = { List<int64>:pages; List<int64>:externals; List<int64>:customs; List<int64>:targets; int64[4]:shown; };        // `shown`: images of a pool that the window system has, the newest first, plus 1
+func:things = Things() never fails { pass Things{ pages: raw list_init::<int64>(16i64), externals: raw list_init::<int64>(4i64), customs: raw list_init::<int64>(4i64), targets: raw list_init::<int64>(4i64), shown: [] }; };
+
+// Things are called by when they were made, from 1 on. 0 is none, and what is below that a number as the library has it, with a minus.
+func:named = int64(List<int64>->:l, int64:k) never fails {
+    if (k < 0i64) { pass (0i64 - k); }
+    if ((k == 0i64) || (k > l.count)) { pass 0i64; }
+    pass (<-l)[k - 1i64];
+};
+
+func:code_of = int64(Error:e) never fails {
+    pick (e) { (EGpuRefused) { pass 1i64; }, (EGpuOutOfMemory) { pass 2i64; }, (EGpuUnsupported) { pass 3i64; }, (EGpuLost) { pass 4i64; }, (*) { pass 9i64; } }
+};
+func:tell = NIL(int64:code, int64:a, int64:b, int64:c) never fails { uint8[1]:none = []; drop answer(code, a, b, c, none[0i64...0i64]); pass NIL; };
+func:page_format = GpuPageFormat(int64:k) pure never fails {
+    pick (k) {
+        (0i64) { pass GpuPageFormat.R8Unorm; }, (1i64) { pass GpuPageFormat.LcdBgra8; }, (2i64) { pass GpuPageFormat.Bgra8Premul; }, (3i64) { pass GpuPageFormat.SlugCurveRgba16i; },
+        (4i64) { pass GpuPageFormat.SlugBandRg16u; }, (5i64) { pass GpuPageFormat.Nv12; }, (*) { pass GpuPageFormat.P010; }
+    }
+};
+func:video_color = GpuVideoColor(int64:matrix, int64:bits) pure never fails {
+    pass GpuVideoColor{ matrix: is (matrix == 0i64) : GpuVideoMatrix.Bt601 : (is (matrix == 1i64) : GpuVideoMatrix.Bt709 : GpuVideoMatrix.Bt2020), full_range: (bits & 1i64) != 0i64,
+                        center_x: (bits & 2i64) != 0i64, center_y: (bits & 4i64) != 0i64 };
+};
+func:open_files = int64() never fails {
+    int64:n = 0i64;
+    int64:i = 0i64;
+    while (i < 256i64) decreases (256i64 - i) { Result<int64>:r = sys(72i64, i, 1i64); if (!r.is_error) { n = n + 1i64; } i = i + 1i64; }
+    pass n;
+};
+
+func:real_names = NIL(GpuFrameDesc->:d, Things->:t) never fails {
+    int64:i = 0i64;
+    while (i < d.batches.count) decreases (d.batches.count - i) {
+        GpuBatch:b = d.batches[i];
+        b.page_a = raw named(@t.pages, b.page_a);
+        b.page_b = raw named(@t.pages, b.page_b);
+        b.external = raw named(@t.externals, b.external);
+        b.custom = raw named(@t.customs, b.custom);
+        d.batches[i] = b;
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+func:init_with = GpuInitDesc(cstring[]:argv, int64:seed, int64:deadline) never fails {
+    GpuInitDesc:n = raw gpu_init_desc(raw arg(argv, 1i64));
+    n.env = string_concat(raw arg(argv, 3i64), "");
+    n.cache_dir = string_concat(raw arg(argv, 4i64), "");
+    if (argv.len > 5i64) { n.x11_visual = raw number(raw arg(argv, 5i64)); }
+    n.restart_seed = seed;
+    if (deadline > 0i64) { n.deadlines.call_ms = deadline; n.deadlines.device_ms = 5i64 * deadline; n.deadlines.pipeline_ms = 5i64 * deadline; }
+    n.limits.max_frame_bytes = 4194304i64;
+    pass n;
+};
+
+// A device that is still compiling may be behind: then there is no frame, and one tries again.
+async func:begin_surely = GpuTargetFrame(GpuRenderer->:r, GpuTargetId:t) {
+    int64:tries = 200i64;
+    while (tries > 0i64) decreases tries {
+        GpuTargetFrame:f = relay (await gpu_begin_frame(r, t));
+        if (f.outcome != GpuOutcome.TimedOut) { pass f; }
+        tries = tries - 1i64;
+    }
+    fail EGpuLost;
+};
+
+// One frame. The answer: what came of it, which image, how old the pixels were; and the size, what was drawn, statistics, and why it was refused.
+// `changed`, if there are any, are five rectangles: what has to be drawn when the pixels are 0, 1, ... frames old.
+async func:one_frame = int64(GpuRenderer->:r, GpuTargetId:t, GpuFrameDesc->:d, Out->:o, fixed uint8[]:changed) {
+    o.n = 0i64;
+    Result<GpuTargetFrame>:g = await begin_surely(r, t);
+    if (g.is_error) { drop tell(raw code_of(g.err), -1i64, 0i64, 0i64); pass -1i64; }
+    GpuTargetFrame:f = g ?| GpuTargetFrame{ outcome: GpuOutcome.Skipped, age: 0i64, width: 0i64, height: 0i64 };
+    if (f.outcome != GpuOutcome.Ready) { drop tell(0i64, f.outcome =>! int64, -1i64, f.age); pass -1i64; }
+    if (changed.len >= 160i64) {
+        In:i = In{ at: 32i64 * (is (f.age > 4i64) : 4i64 : f.age) };
+        d.repaint = raw rect(changed, @i);
+    }
+    drop put64(o, f.width);
+    drop put64(o, f.height);
+    Result<GpuFrameResult>:q = await gpu_render_frame(r, d);
+    if (q.is_error) {
+        GpuVerdict:v = raw gpu_refusal(r);
+        drop put64(o, v.why =>! int64);
+        drop put64(o, v.index);
+        drop answer(raw code_of(q.err), -1i64, -1i64, f.age, o.bytes[0i64...o.n]);
+        drop gpu_cancel_frame(r);
+        pass -1i64;
+    }
+    GpuFrameResult:x = q ?| GpuFrameResult{ outcome: GpuOutcome.Skipped, image: -1i64, drawn: NO_PIXELS, stats: NO_STATS };
+    int64[13]:v = [x.drawn.x0, x.drawn.y0, x.drawn.x1, x.drawn.y1, x.stats.check_ns, x.stats.plan_ns, x.stats.encode_ns, x.stats.wire_ns, x.stats.draw_calls, x.stats.passes, x.stats.record_bytes, x.stats.layers,
+                   x.stats.blurs];
+    int64:i = 0i64;
+    while (i < 13i64) decreases (13i64 - i) { drop put64(o, v[i]); i = i + 1i64; }
+    drop answer(0i64, x.outcome =>! int64, x.image, f.age, o.bytes[0i64...o.n]);
+    pass x.image;
+};
+// What a host does with an image of a pool: it is shown, and the window system gives back the one that was shown `holds` frames ago.
+func:show_image = NIL(GpuRenderer->:r, GpuTargetId:t, Things->:h, int64:image, int64:holds) never fails {
+    if (image < 0i64) { pass NIL; }
+    Result<NIL>:g = gpu_target_submitted(r, t, image);
+    if (g.is_error) { }
+    int64:gone = h.shown[(holds - 1i64) & 3i64] - 1i64;
+    int64:i = 3i64;
+    while (i > 0i64) decreases i { h.shown[i] = h.shown[i - 1i64]; i = i - 1i64; }
+    h.shown[0i64] = image + 1i64;
+    if (gone >= 0i64) { Result<NIL>:e = gpu_target_released(r, t, gone); if (e.is_error) { } }
+    pass NIL;
+};
+
+func:told = NIL(Result<NIL>:r) never fails { int64:code = 0i64; if (r.is_error) { code = raw code_of(r.err); } drop tell(code, 0i64, 0i64, 0i64); pass NIL; };
+func:yes = NIL(bool:b) never fails { drop tell(is (b) : 0i64 : 1i64, 0i64, 0i64, 0i64); pass NIL; };
+
+// The script, until its end or a call that begins the renderer anew: what that says about the next one, or 0.
+#[derive(Copy)]
+struct:Next = { int64:seed; int64:deadline; };
+async func:play = Next(GpuRenderer->:r, fixed uint8[]:b, In->:i, GpuFrameDesc->:d, Things->:t, Out->:o) {
+    while (i.at < b.len) unbounded {
+        int64:op = raw next(b, i);
+        int64[8]:a = [];
+        int64:n = raw next(b, i);
+        int64:k = 0i64;
+        while (k < n) decreases (n - k) { int64:v = raw next(b, i); if (k < 8i64) { a[k] = v; } k = k + 1i64; }
+        int64:bytes = raw next(b, i);
+        fixed uint8[]:data = b[i.at...(i.at + bytes)];
+        i.at = i.at + ((bytes + 7i64) & ~7i64);
+        o.n = 0i64;
+        if (op == 1i64) {
+            Result<GpuPageId>:g = await gpu_page_create(r, raw page_format(a[0i64]), a[1i64], a[2i64]);
+            GpuPageId:made = g ?| NO_PAGE;
+            int64:id = made.id;
+            if (id != 0i64) { drop list_push(@t.pages, id); }
+            int64:code = 0i64;
+            if (g.is_error) { code = raw code_of(g.err); }
+            drop tell(code, id, 0i64, 0i64);
+        }
+        else if (op == 2i64) { Result<NIL>:g = await gpu_page_write_rect(r, GpuPageId{ id: raw named(@t.pages, a[0i64]) }, a[1i64], a[2i64], a[3i64], a[4i64], data, a[5i64]); drop told(g); }
+        else if (op == 3i64) { Result<NIL>:g = await gpu_page_write_plane(r, GpuPageId{ id: raw named(@t.pages, a[0i64]) }, a[1i64], data, a[2i64]); drop told(g); }
+        else if (op == 4i64) { drop yes(raw gpu_page_destroy(r, GpuPageId{ id: raw named(@t.pages, a[0i64]) })); }
+        else if (op == 5i64) {
+            Result<GpuExternalId>:g = gpu_external_create(r);
+            GpuExternalId:made = g ?| GpuExternalId{ id: 0i64 };
+            int64:id = made.id;
+            if (id != 0i64) { drop list_push(@t.externals, id); }
+            int64:code = 0i64;
+            if (g.is_error) { code = raw code_of(g.err); }
+            drop tell(code, id, 0i64, 0i64);
+        }
+        else if (op == 6i64) {
+            drop yes(raw gpu_external_set_frame(r, GpuExternalId{ id: raw named(@t.externals, a[0i64]) }, GpuPageId{ id: raw named(@t.pages, a[1i64]) }, raw video_color(a[2i64], a[3i64])));
+        }
+        else if (op == 7i64) { drop yes(raw gpu_external_destroy(r, GpuExternalId{ id: raw named(@t.externals, a[0i64]) })); }
+        else if ((op == 8i64) || (op == 9i64)) {
+            List<uint32>:w = raw list_init::<uint32>(256i64);
+            int64:at = 0i64;
+            while (at + 4i64 <= data.len) decreases (data.len - at) {
+                drop list_push(@w, (data[at] => uint32) | ((data[at + 1i64] => uint32) << 8u32) | ((data[at + 2i64] => uint32) << 16u32) | ((data[at + 3i64] => uint32) << 24u32));
+                at = at + 4i64;
+            }
+            if (op == 9i64) { Result<NIL>:g = await gpu_custom_pipeline_replace(r, GpuCustomId{ id: raw named(@t.customs, a[0i64]) }, w[0i64...w.count], a[1i64]); drop told(g); }
+            else {
+                Result<GpuCustomId>:g = await gpu_custom_pipeline_create(r, w[0i64...w.count], a[0i64]);
+                GpuCustomId:made = g ?| GpuCustomId{ id: 0i64 };
+            int64:id = made.id;
+                if (id != 0i64) { drop list_push(@t.customs, id); }
+                int64:code = 0i64;
+            if (g.is_error) { code = raw code_of(g.err); }
+            drop tell(code, id, 0i64, 0i64);
+            }
+        }
+        else if (op == 10i64) { drop yes(raw gpu_custom_pipeline_destroy(r, GpuCustomId{ id: raw named(@t.customs, a[0i64]) })); }
+        else if ((op >= 11i64) && (op <= 13i64)) {
+            Result<GpuTargetId>:g = fail_first();
+            if (op == 11i64) { g = await gpu_target_headless(r, a[0i64], a[1i64]); }
+            else if (op == 12i64) { g = await gpu_target_window(r, a[0i64], a[1i64], a[2i64], a[3i64] != 0i64); }
+            else {
+                GpuDmaBufConstraints:c = GpuDmaBufConstraints{ fourcc: a[0i64], count: bytes >> 3i64, modifiers: [] };
+                k = 0i64;
+                while ((k < c.count) && (k < 64i64)) decreases (64i64 - k) { c.modifiers[k] = raw get64(data, 8i64 * k); k = k + 1i64; }
+                g = await gpu_target_dmabuf(r, @c, a[1i64], a[2i64]);
+            }
+            GpuTargetId:made = g ?| GpuTargetId{ id: 0i64 };
+            int64:id = made.id;
+            if (id != 0i64) { drop list_push(@t.targets, id); }
+            int64:code = 0i64;
+            if (g.is_error) { code = raw code_of(g.err); }
+            drop tell(code, id, 0i64, 0i64);
+        }
+        else if (op == 14i64) { Result<NIL>:g = gpu_target_resize(r, GpuTargetId{ id: raw named(@t.targets, a[0i64]) }, a[1i64], a[2i64]); drop told(g); }
+        else if (op == 15i64) { Result<NIL>:g = await gpu_target_destroy(r, GpuTargetId{ id: raw named(@t.targets, a[0i64]) }); drop told(g); }
+        else if (op == 16i64) {
+            In:j = In{ at: 0i64 };
+            drop read_desc(data, @j, d);
+            drop real_names(d, t);
+            discard(relay (await one_frame(r, GpuTargetId{ id: raw named(@t.targets, a[0i64]) }, d, o, data[0i64...0i64])));
+        }
+        else if (op == 30i64) {                 // the same as a host does it, with an image of a pool: five rectangles, and then the description
+            In:j = In{ at: 160i64 };
+            drop read_desc(data, @j, d);
+            drop real_names(d, t);
+            GpuTargetId:to = GpuTargetId{ id: raw named(@t.targets, a[0i64]) };
+            int64:image = relay (await one_frame(r, to, d, o, data[0i64...160i64]));
+            drop show_image(r, to, t, image, a[1i64]);
+        }
+        else if (op == 17i64) {                 // the last description again, for another part
+            d.repaint = RectPx{ x0: a[1i64], y0: a[2i64], x1: a[3i64], y1: a[4i64] };
+            discard(relay (await one_frame(r, GpuTargetId{ id: raw named(@t.targets, a[0i64]) }, d, o, data[0i64...0i64])));
+        }
+        else if (op == 18i64) {
+            buffer:p = buffer_new(4i64 * (a[1i64] * a[2i64]));
+            Result<NIL>:g = await gpu_readback(r, GpuTargetId{ id: raw named(@t.targets, a[0i64]) }, p[0i64...p.len]);
+            if (g.is_error) { drop told(g); } else { drop answer(0i64, a[1i64], a[2i64], 0i64, p[0i64...p.len]); }
+        }
+        else if (op == 19i64) {
+            Result<GpuCounters>:g = await gpu_counters(r);
+            int64:code = 0i64;
+            if (g.is_error) { code = raw code_of(g.err); }
+            GpuCounters:c = g ?| GpuCounters{ errors: -1i64, warnings: -1i64, pipelines: 0i64, sets: 0i64, memories: 0i64, things: 0i64, calls: 0i64 };
+            int64[8]:v = [c.errors, c.warnings, c.pipelines, c.sets, c.memories, c.things, c.calls, raw open_files()];
+            k = 0i64;
+            while (k < 8i64) decreases (8i64 - k) { drop put64(o, v[k]); k = k + 1i64; }
+            drop answer(code, 0i64, 0i64, 0i64, o.bytes[0i64...o.n]);
+        }
+        else if (op == 20i64) {
+            GpuCaps:c = raw gpu_caps(r);
+            bool[8]:v = [c.is_software, c.lcd_dual_source, c.can_present_x11, c.can_export_dmabuf, c.same_device_as_display, c.implicit_sync, c.present_is_copy, c.validation];
+            k = 0i64;
+            while (k < 8i64) decreases (8i64 - k) { drop put64(o, is (v[k]) : 1i64 : 0i64); k = k + 1i64; }
+            drop put64(o, c.max_side);
+            drop answer(0i64, c.api_version, 0i64, 0i64, o.bytes[0i64...o.n]);
+        }
+        else if (op == 21i64) { drop gpu_set_quality(r, is (a[0i64] == 0i64) : GpuQuality.Full : GpuQuality.NoBlur); drop yes(true); }
+        else if (op == 22i64) {                 // a frame that begins and is not drawn
+            Result<GpuTargetFrame>:g = await begin_surely(r, GpuTargetId{ id: raw named(@t.targets, a[0i64]) });
+            int64:code = 0i64;
+            if (g.is_error) { code = raw code_of(g.err); }
+            GpuTargetFrame:f = g ?| GpuTargetFrame{ outcome: GpuOutcome.Skipped, age: 0i64, width: 0i64, height: 0i64 };
+            drop gpu_cancel_frame(r);
+            drop tell(code, f.outcome =>! int64, f.age, f.width);
+        }
+        else if (op == 23i64) {
+            Result<GpuDmaBufImage>:g = gpu_target_image(r, GpuTargetId{ id: raw named(@t.targets, a[0i64]) }, is (a[1i64] < 0i64) : t.shown[0i64] - 1i64 : a[1i64]);
+            if (g.is_error) { drop tell(raw code_of(g.err), 0i64, 0i64, 0i64); continue; }
+            GpuDmaBufImage:m = move(g) ?| GpuDmaBufImage{ file: -1i64, fourcc: 0i64, modifier: 0i64, width: 0i64, height: 0i64, planes: 0i64, offset: [], pitch: [] };
+            // Its pixels, by a mapping of this program's own, when they lie in rows
+            drop put64(o, m.fourcc); drop put64(o, m.modifier); drop put64(o, m.width); drop put64(o, m.height); drop put64(o, m.offset[0i64]); drop put64(o, m.pitch[0i64]);
+            if (m.modifier == 0i64) {
+                int64:size = m.offset[0i64] + (m.height * m.pitch[0i64]);
+                Result<int64>:at = sys(9i64, 0i64, size, 1i64, 1i64, m.file, 0i64);
+                int64:address = at ?| 0i64;
+                if (address > 0i64) {
+                    uint8[]:p = #wild_slice<uint8>(#wild_ptr<uint8>(address), size);
+                    drop put_text(o, p[0i64...size]);
+                    Result<int64>:u = sys(11i64, address, size);
+                    if (u.is_error) { }
+                }
+            }
+            drop answer(0i64, m.file, 0i64, 0i64, o.bytes[0i64...o.n]);
+        }
+        else if (op == 24i64) { Result<NIL>:g = gpu_target_submitted(r, GpuTargetId{ id: raw named(@t.targets, a[0i64]) }, a[1i64]); drop told(g); }
+        else if (op == 25i64) { Result<NIL>:g = gpu_target_released(r, GpuTargetId{ id: raw named(@t.targets, a[0i64]) }, a[1i64]); drop told(g); }
+        else if (op == 26i64) {                 // a signal for the driver
+            Result<int64>:g = sys(SYS_KILL, raw gpu_driver_pid(r), a[0i64]);
+            drop tell(is (g.is_error) : 9i64 : 0i64, raw gpu_driver_pid(r), 0i64, 0i64);
+        }
+        else if (op == 27i64) {
+            string:s = raw gpu_fault_text(r);
+            drop put64(o, r.device.c.link.driver.calls);
+            drop put_text(o, string_bytes(s));
+            drop answer(is (raw gpu_is_lost(r)) : 1i64 : 0i64, (raw gpu_fault(r)) =>! int64, raw gpu_next_seed(r), raw open_files(), o.bytes[0i64...o.n]);
+        }
+        else if (op == 31i64) {                 // a fault goes along with whatever call comes next, for a driver that has them built in
+            if (raw begin_cmd(@r.device.c.link.now, OP_FAULT, 3i64)) { drop put(@r.device.c.link.now, a[0i64]); drop put(@r.device.c.link.now, a[1i64]); drop put(@r.device.c.link.now, 0i64); }
+            drop yes(true);
+        }
+        else if (op == 28i64) { pass Next{ seed: raw gpu_next_seed(r), deadline: a[0i64] }; }
+        else if (op == 29i64) { await sleep(raw duration_ns(1000000i64 * a[0i64])) ?| NIL; drop yes(true); }
+        else { drop tell(99i64, op, 0i64, 0i64); pass Next{ seed: 0i64, deadline: 0i64 }; }
+    }
+    pass Next{ seed: 0i64, deadline: 0i64 };
+};
+func:fail_first = GpuTargetId() { fail EGpuRefused; };
+
+async func:main = int32(cstring[]:argv) {
+    if (argv.len < 5i64) { exit 0i32; }
+    FileBytes:read = raw load_file(raw arg(argv, 2i64));
+    fixed uint8[]:b = read.bytes[0i64...read.bytes.len];
+    In:i = In{ at: 0i64 };
+    GpuFrameDesc:d = raw frame_desc();
+    Things:t = raw things();
+    Out:o = raw out_make();
+    Next:n = Next{ seed: 0i64, deadline: raw next(b, @i) };
+    bool:more = true;
+    while (more) unbounded {
+        GpuInitDesc:w = raw init_with(argv, n.seed, n.deadline);
+        int64:began = mono_now();
+        Result<GpuRenderer>:g = await gpu_init_begin(@w);
+        if (g.is_error) { drop tell(raw code_of(g.err), -7i64, 0i64, 0i64); exit 0i32; }
+        GpuRenderer:r = move(g) ?! EGpuLost;
+        // How long that took, the longest step, all of them, and how many
+        int64[4]:times = [(mono_now()) - began, 0i64, 0i64, 0i64];
+        bool:ready = false;
+        while (!ready) unbounded {
+            Result<GpuProgress>:s = await gpu_init_step(@r);
+            if (s.is_error) { drop tell(raw code_of(s.err), -7i64, 0i64, 0i64); Result<NIL>:e = await gpu_shutdown(@r); if (e.is_error) { } exit 0i32; }
+            GpuProgress:p = s ?| GpuProgress{ ready: true, done: 0i64, total: 0i64, step_ns: 0i64 };
+            ready = p.ready;
+            if (p.step_ns > times[1i64]) { times[1i64] = p.step_ns; }
+            times[2i64] = times[2i64] + p.step_ns;
+            times[3i64] = p.total;
+        }
+        o.n = 0i64;
+        int64:k = 0i64;
+        while (k < 4i64) decreases (4i64 - k) { drop put64(@o, times[k]); k = k + 1i64; }
+        drop answer(0i64, raw gpu_driver_pid(@r), n.seed, raw open_files(), o.bytes[0i64...o.n]);
+        Result<Next>:p = await play(@r, b, @i, @d, @t, @o);
+        if (p.is_error) { exit 6i32; }
+        n = p ?| Next{ seed: 0i64, deadline: 0i64 };
+        Result<NIL>:e = await gpu_shutdown(@r);
+        if (e.is_error) { exit 5i32; }
+        more = (n.seed != 0i64);
+    }
+    exit 0i32;
+};
+
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (EGpuUnsupported, EGpuLost, EGpuRefused, EGpuOutOfMemory) { exit 125i32; },
+        (BadPath)           { exit 117i32; },
+        (EDriverSpawn)      { exit 118i32; },
+        (EDriverFault)      { exit 119i32; },
+        (EDriverDeadline)   { exit 120i32; },
+        (EDriverProtocol)   { exit 121i32; },
+        (EDriverError)      { exit 122i32; },
+        (EBridgePoisoned, ERingFull, EShmCreate, EShmSeal, EShmMap, DeadlineExceeded) { exit 123i32; },
+        (EVkContextLost, EVkDeviceLost, EVkUnsupported, EVkOutOfMemory, EVkFailed, EVkBadUse, EVkBadPipeline) { exit 124i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

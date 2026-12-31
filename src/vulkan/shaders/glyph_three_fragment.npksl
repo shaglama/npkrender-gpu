@@ -1,0 +1,14 @@
+import base::{Placed, pixel, local, colour_of, light_of, clip_cover};
+import glyph_record::{records, page_at, in_two};
+
+struct Two { @location(0) @blend_src(0) color: vec4<f32>, @location(0) @blend_src(1) part: vec4<f32>, };
+
+// A glyph with a number for each stripe of a pixel, in linear light.
+@fragment
+fn main(in: Placed) -> Two {
+    let r = records.list[in.record];
+    let taken = page_at(local(in) - vec2<f32>(r.at), in_two(r.texel), in_two(r.size), in.whole != 0u);
+    let ink = colour_of(r.color);
+    let part = taken.rgb * (ink.a * clip_cover(pixel(in.position)) * in.opacity);
+    return Two(vec4<f32>(light_of(ink.rgb) * part, part.g), vec4<f32>(part, part.g));
+}

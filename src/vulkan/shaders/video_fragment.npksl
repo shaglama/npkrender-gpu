@@ -1,0 +1,26 @@
+import base::{Placed, pixel, local, colour_of, fitting, boxed, edge_distance, covered, clip_cover, draw};
+import sprite_record::{records, part_of, smooth_at, texel_of, SMOOTH};
+@group(2) @binding(2) var brightness: texture_2d<f32>;
+@group(2) @binding(3) var tones: texture_2d<f32>;
+@group(2) @binding(4) var between: sampler;
+
+// A frame of video: brightness, and two numbers for the colour at half the size. The three rows `a`, `b` and `c` of a matrix make red, green and blue of them; `quad` says how far the middle of a
+// colour's pixel is from where it belongs, as a part of the picture.
+@fragment
+fn main(in: Placed) -> @location(0) vec4<f32> {
+    let r = records.list[in.record];
+    let p = local(in);
+    let box = boxed(r.box);
+    let radii = fitting(r.box, r.radii);
+    let size = vec2<f32>(textureDimensions(brightness, 0));
+    let part = part_of(r, size);
+    let at = mix(part.xy, part.zw, (p - box.xy) / max(box.zw - box.xy, vec2<f32>(0.000001)));
+    var middle = smooth_at(at, part);
+    if (r.bits & SMOOTH) == 0u { middle = vec2<f32>(texel_of(at, part)) + 0.5; }
+    let y = textureSampleLevel(brightness, between, middle / size, 0.0).r;
+    let tone = textureSampleLevel(tones, between, middle / size + draw.quad.xy, 0.0).rg;
+    let v = vec4<f32>(y, tone, 1.0);
+    let color = vec4<f32>(saturate(vec3<f32>(dot(draw.a, v), dot(draw.b, v), dot(draw.c, v))), 1.0);
+    let cover = covered(edge_distance(p, box, radii, radii) * in.scale) * clip_cover(pixel(in.position));
+    return color * colour_of(r.tint) * (cover * in.opacity);
+}

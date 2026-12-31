@@ -1,0 +1,249 @@
+mod:frame_plan;
+
+// From a description to steps: which layer is drawn when and how much of it, what is copied in between, and when the way of blending changes. It takes a description that validate_frame_desc has found
+// to be good, and always gives the same steps for the same one.
+use "../contracts/gpu_types.npk".*;
+use "../contracts/gpu_records.npk".*;
+use "./blur_plan.npk".*;
+
+#[derive(Copy)]
+pub enum:PlanStepKind = {
+    Begin;              // drawing into `layer`, whose pixels `area` it is about. `first`: they are cleared. `second`: blending is in linear light. `last`: nothing comes after it
+    Draw;               // the batch, in `area`
+    Copy;               // `area` of the layer is needed as it is now, by the steps until the next copy
+    Blur;               // and what is behind the child of `batch`, blurred
+    Backdrop;           // which is put there
+    Tint;               // or a colour instead
+    Close;              // of drawing. `last`: nothing more goes into this layer
+};
+
+#[derive(Copy)]
+pub struct:PlanStep = { PlanStepKind:kind; int64:layer; int64:batch; RectPx:area; bool:second; bool:first; bool:last; };
+
+// `bounds` are the pixels of the target that the layer has room for, and `area` those that are drawn. Nothing is drawn of a layer without any.
+#[derive(Copy)]
+pub struct:PlanLayer = { RectPx:bounds; RectPx:area; bool:has_blur; int64:put_by; };            // `has_blur`: somewhere in it. `put_by`: the batch that puts it onto its parent, or -1
+
+pub struct:FramePlan = {
+    List<PlanStep>:steps;
+    List<PlanLayer>:layers;
+    RectPx:area;                // what is drawn of the target: at least the part that was asked for
+    bool:keeps;                 // the rest of the target stays as it is
+    int64:draws; int64:scopes; int64:blurs;
+    List<int64>:next;           // the batch of the same layer behind this one, or -1
+    List<int64>:head; List<int64>:tail;
+};
+
+pub func:frame_plan = FramePlan() never fails {
+    pass FramePlan{ steps: raw list_init::<PlanStep>(64i64), layers: raw list_init::<PlanLayer>(8i64), area: NO_PIXELS, keeps: false, draws: 0i64, scopes: 0i64, blurs: 0i64,
+                    next: raw list_init::<int64>(64i64), head: raw list_init::<int64>(8i64), tail: raw list_init::<int64>(8i64) };
+};
+
+// Whether a frame may keep the target's old pixels: only when the image holds an earlier frame (age >= 1) and the part that is drawn is smaller than the target.
+pub func:gpu_frame_keeps_old_pixels = bool(int64:age, RectPx:area, int64:target_w, int64:target_h) pure never fails {
+    if (age < 1i64) { pass false; }
+    if ((target_w <= 0i64) || (target_h <= 0i64)) { pass false; }
+    pass ((area.x0 > 0i64) || (area.y0 > 0i64) || (area.x1 < target_w) || (area.y1 < target_h));
+};
+
+func:step = NIL(FramePlan->:p, PlanStepKind:kind, int64:layer, int64:batch, RectPx:area, bool:second, bool:first, bool:last) never fails {
+    drop list_push(@p.steps, PlanStep{ kind: kind, layer: layer, batch: batch, area: area, second: second, first: first, last: last });
+    if (kind == PlanStepKind.Begin) { p.scopes = p.scopes + 1i64; }
+    else if ((kind == PlanStepKind.Draw) || (kind == PlanStepKind.Backdrop) || (kind == PlanStepKind.Tint)) { p.draws = p.draws + 1i64; }
+    else if (kind == PlanStepKind.Blur) { p.blurs = p.blurs + 1i64; }
+    pass NIL;
+};
+
+// Which batches belong to which layer, and which of them puts a layer where.
+func:sort_batches = NIL(FramePlan->:p, GpuFrameDesc->:d, RectPx:whole) never fails {
+    drop list_clear(@p.next);
+    drop list_clear(@p.head);
+    drop list_clear(@p.tail);
+    drop list_clear(@p.layers);
+    int64:i = 0i64;
+    while (i < d.layers.count) decreases (d.layers.count - i) {
+        drop list_push(@p.head, -1i64);
+        drop list_push(@p.tail, -1i64);
+        drop list_push(@p.layers, PlanLayer{ bounds: is (i == 0i64) : whole : raw common_pixels(d.layers[i].bounds, whole), area: NO_PIXELS, has_blur: false, put_by: -1i64 });
+        i = i + 1i64;
+    }
+    i = 0i64;
+    while (i < d.batches.count) decreases (d.batches.count - i) {
+        GpuBatch:b = d.batches[i];
+        drop list_push(@p.next, -1i64);
+        if (p.tail[b.layer] < 0i64) { p.head[b.layer] = i; } else { p.next[p.tail[b.layer]] = i; }
+        p.tail[b.layer] = i;
+        if ((b.kind == GpuBatchKind.Layer) || (b.kind == GpuBatchKind.LayerMask)) { p.layers[b.child].put_by = i; }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+func:blurs = bool(FramePlan->:p, GpuFrameDesc->:d, int64:layer, bool:allowed) never fails {
+    int64:by = p.layers[layer].put_by;
+    pass (allowed && (by >= 0i64) && (d.layers[layer].sigma > 0i64) && (d.batches[by].kind == GpuBatchKind.Layer));
+};
+// What can be seen of a layer in its parent, of which `outer` can.
+func:seen_part = RectPx(FramePlan->:p, GpuFrameDesc->:d, int64:layer, RectPx:outer) never fails {
+    int64:by = p.layers[layer].put_by;
+    if (by < 0i64) { pass NO_PIXELS; }
+    pass (raw common_pixels(raw common_pixels(p.layers[layer].bounds, outer), d.batches[by].scissor));
+};
+
+// What has to be drawn when `asked` has changed. A blur sees more than is under its layer: a change within its reach changes it, and it needs what is there now and not what a frame of before left there.
+func:needed_area = RectPx(FramePlan->:p, GpuFrameDesc->:d, RectPx:asked, RectPx:whole, bool:allowed) never fails {
+    RectPx:area = asked;
+    if (raw pixels_are_empty(area)) { pass NO_PIXELS; }
+    int64:rounds = d.layers.count;
+    while (rounds > 0i64) decreases rounds {
+        RectPx:before = area;
+        int64:i = 1i64;
+        while (i < d.layers.count) decreases (d.layers.count - i) {
+            if (raw blurs(p, d, i, allowed)) {
+                // Of the whole picture: its parents only cut it
+                RectPx:seen = raw common_pixels(p.layers[i].bounds, d.batches[p.layers[i].put_by].scissor);
+                int64:up = d.layers[i].parent;
+                int64:turns = i;
+                while ((up > 0i64) && (turns > 0i64)) decreases turns {
+                    seen = raw seen_part(p, d, up, seen);
+                    up = d.layers[up].parent;
+                    turns = turns - 1i64;
+                }
+                RectPx:near = raw common_pixels(raw grown_pixels(seen, (raw blur_plan(d.layers[i].sigma)).reach), whole);
+                if (!(raw pixels_are_empty(raw common_pixels(near, area)))) { area = raw joined_pixels(area, near); }
+            }
+            i = i + 1i64;
+        }
+        if ((area.x0 == before.x0) && (area.y0 == before.y0) && (area.x1 == before.x1) && (area.y1 == before.y1)) { break; }
+        rounds = rounds - 1i64;
+    }
+    pass area;
+};
+
+// The parts of all layers. A layer with a blur in it is drawn as a whole, because that sees what is outside of what can be seen.
+func:layer_areas = NIL(FramePlan->:p, GpuFrameDesc->:d, RectPx:area, bool:allowed) never fails {
+    int64:i = d.layers.count - 1i64;
+    while (i > 0i64) decreases i {
+        if ((p.layers[i].has_blur) || (raw blurs(p, d, i, allowed))) { p.layers[d.layers[i].parent].has_blur = true; }
+        i = i - 1i64;
+    }
+    p.layers[0i64].area = area;
+    i = 1i64;
+    while (i < d.layers.count) decreases (d.layers.count - i) {
+        RectPx:outer = p.layers[d.layers[i].parent].area;
+        int64:by = p.layers[i].put_by;
+        RectPx:r = NO_PIXELS;
+        if (by >= 0i64) {
+            r = raw common_pixels(p.layers[i].bounds, outer);
+            if (d.batches[by].kind == GpuBatchKind.Layer) { r = raw common_pixels(r, d.batches[by].scissor); }
+        }
+        if ((p.layers[i].has_blur) && (!(raw pixels_are_empty(r)))) { r = p.layers[i].bounds; }
+        p.layers[i].area = r;
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+
+func:is_opaque_pass = bool(GpuBatchKind:k) pure never fails { pass (k == GpuBatchKind.Opaque); };
+func:is_linear = bool(GpuBatch:b) pure never fails { pass (((b.kind == GpuBatchKind.Glyph) || (b.kind == GpuBatchKind.Slug)) && b.linear); };
+
+struct:Scope = { bool:is_open; bool:second; bool:first; int64:begin; };
+// Drawing goes on in the way that is needed.
+func:enter = NIL(FramePlan->:p, Scope->:s, int64:layer, bool:second) never fails {
+    if (s.is_open && (s.second == second)) { pass NIL; }
+    if (s.is_open) { drop step(p, PlanStepKind.Close, layer, -1i64, p.layers[layer].area, s.second, false, false); }
+    drop step(p, PlanStepKind.Begin, layer, -1i64, p.layers[layer].area, second, s.first, false);
+    s.begin = p.steps.count - 1i64;
+    s.is_open = true;
+    s.second = second;
+    s.first = false;
+    pass NIL;
+};
+func:leave = NIL(FramePlan->:p, Scope->:s, int64:layer) never fails {
+    if (s.is_open) { drop step(p, PlanStepKind.Close, layer, -1i64, p.layers[layer].area, s.second, false, false); s.is_open = false; }
+    pass NIL;
+};
+
+func:draw_batch = NIL(FramePlan->:p, GpuFrameDesc->:d, Scope->:s, int64:layer, int64:i, bool:allowed) never fails {
+    GpuBatch:b = d.batches[i];
+    RectPx:area = raw common_pixels(b.scissor, p.layers[layer].area);
+    if (b.kind == GpuBatchKind.Layer) {
+        GpuLayer:l = d.layers[b.child];
+        area = raw common_pixels(raw common_pixels(p.layers[b.child].bounds, b.scissor), p.layers[layer].area);
+        if ((raw pixels_are_empty(area)) || (raw pixels_are_empty(p.layers[b.child].area))) { pass NIL; }
+        if (raw blurs(p, d, b.child, allowed)) {
+            RectPx:near = raw common_pixels(raw grown_pixels(area, (raw blur_plan(l.sigma)).reach), p.layers[layer].area);
+            // A layer whose content is all from the frame has to have begun before anything of it is copied
+            drop enter(p, s, layer, false);
+            drop leave(p, s, layer);
+            drop step(p, PlanStepKind.Copy, layer, i, near, false, false, false);
+            drop step(p, PlanStepKind.Blur, layer, i, area, false, false, false);
+            drop enter(p, s, layer, false);
+            drop step(p, PlanStepKind.Backdrop, layer, i, area, false, false, false);
+        }
+        else if (l.sigma > 0i64) {
+            drop enter(p, s, layer, false);
+            drop step(p, PlanStepKind.Tint, layer, i, area, false, false, false);
+        }
+        if (l.blend != GpuBlend.SrcOver) {
+            drop enter(p, s, layer, false);
+            drop leave(p, s, layer);
+            drop step(p, PlanStepKind.Copy, layer, i, area, false, false, false);
+        }
+        drop enter(p, s, layer, false);
+        drop step(p, PlanStepKind.Draw, layer, i, area, false, false, false);
+        pass NIL;
+    }
+    if ((b.kind == GpuBatchKind.LayerMask) || (b.kind == GpuBatchKind.PathMask)) {
+        // Outside of the scissor nothing is left: the shader does that
+        area = p.layers[layer].area;
+        drop enter(p, s, layer, false);
+        drop step(p, PlanStepKind.Draw, layer, i, area, false, false, false);
+        pass NIL;
+    }
+    if ((raw pixels_are_empty(area)) || (b.count < 1i64)) { pass NIL; }
+    drop enter(p, s, layer, raw is_linear(b));
+    drop step(p, PlanStepKind.Draw, layer, i, area, s.second, false, false);
+    pass NIL;
+};
+
+// The steps for a target of this size, whose image has what was drawn `age` frames ago. The last layer comes first: whatever is in another layer has a larger number than that one.
+pub func:plan_frame = NIL(FramePlan->:p, GpuFrameDesc->:d, int64:width, int64:height, int64:age, GpuQuality:quality) never fails {
+    RectPx:whole = RectPx{ x0: 0i64, y0: 0i64, x1: width, y1: height };
+    bool:allowed = (quality == GpuQuality.Full);
+    drop list_clear(@p.steps);
+    p.draws = 0i64;
+    p.scopes = 0i64;
+    p.blurs = 0i64;
+    drop sort_batches(p, d, whole);
+    p.area = raw needed_area(p, d, is (age < 1i64) : whole : raw common_pixels(d.repaint, whole), whole, allowed);
+    p.keeps = raw gpu_frame_keeps_old_pixels(age, p.area, width, height);
+    if (raw pixels_are_empty(p.area)) { pass NIL; }
+    drop layer_areas(p, d, p.area, allowed);
+    int64:layer = d.layers.count - 1i64;
+    while (layer >= 0i64) decreases (layer + 1i64) {
+        if (!(raw pixels_are_empty(p.layers[layer].area))) {
+            Scope:s = Scope{ is_open: false, second: false, first: true, begin: 0i64 };
+            int64:i = p.head[layer];
+            while (i >= 0i64) unbounded {
+                if (raw is_opaque_pass(d.batches[i].kind)) { drop draw_batch(p, d, @s, layer, i, allowed); }
+                i = p.next[i];
+            }
+            i = p.head[layer];
+            while (i >= 0i64) unbounded {
+                if (!(raw is_opaque_pass(d.batches[i].kind))) { drop draw_batch(p, d, @s, layer, i, allowed); }
+                i = p.next[i];
+            }
+            // What nobody draws into has to be cleared, too
+            if (s.first) { drop enter(p, @s, layer, false); }
+            if (s.is_open) {
+                drop step(p, PlanStepKind.Close, layer, -1i64, p.layers[layer].area, s.second, false, true);
+                PlanStep:b = p.steps[s.begin];
+                b.last = true;
+                p.steps[s.begin] = b;
+            }
+        }
+        layer = layer - 1i64;
+    }
+    pass NIL;
+};

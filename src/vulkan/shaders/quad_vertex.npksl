@@ -1,0 +1,8 @@
+import base::{draw, corner_of};
+
+// A quad without a record: `quad` in pixels of the target.
+@vertex
+fn main(@builtin(vertex_index) vertex: u32) -> @builtin(position) vec4<f32> {
+    let p = mix(draw.quad.xy, draw.quad.zw, corner_of(vertex));
+    return vec4<f32>((p - draw.origin) / draw.size * 2.0 - 1.0, draw.depth, 1.0);
+}

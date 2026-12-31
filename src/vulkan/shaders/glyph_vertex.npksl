@@ -1,0 +1,8 @@
+import base::{Placed, place_texels};
+import glyph_record::{records, in_two};
+
+@vertex
+fn main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> Placed {
+    let r = records.list[instance];
+    return place_texels(vertex, r.at, in_two(r.size), r.z, r.slot & 1023u, instance);
+}

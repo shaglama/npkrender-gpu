@@ -1,7 +1,7 @@
 # npkrender_gpu -- the manifest.
 #
 # The schema is the compiler's (nitpick meta/specs/BUILD_REFERENCE.md section 1): a key it does not list is refused by name.
-# `npkg` cannot build a library yet, so `scripts/verify_seed.sh` invokes npkc, llc, opt and ld.lld itself, with
+# `npkg` cannot build a library yet, so scripts/build.sh invokes npkc, llc, opt and ld.lld itself, with
 # `--extra-picky=no-wildx` on every compile.
 
 [project]
@@ -11,7 +11,7 @@ description = "GPU 2D renderer of instanced UI primitives (Vulkan through npkvul
 authors     = ["Randy"]
 target      = "library"
 
-# `entry` is the Phase-0 seed until the first work package that lands real source replaces it: an entry must exist.
+# The Phase-0 seed: a library has no program of its own, and an entry must exist.
 [build]
 entry     = "src/seed/npkrender_gpu_seed.npk"
 output    = "build/npkrender_gpu_seed"
@@ -28,10 +28,11 @@ opt-flags     = ["-O2", "-S"]
 lld-flags     = ["-static"]
 
 # EMPTY ON PURPOSE. The compiler parses this table but resolves nothing from it yet, and its form is `{ path, version }`,
-# never a git URL (BUILD_REFERENCE.md section 1). This package depends on, and must be built after:
-#   npkvulkan  (imported only by modules under src/vulkan/: PORT-VK-01, 04, 05, 07..12)
-# `npkshaderc` becomes a build tool of this package when its built-in shaders move to `.npksl` sources (Wave F1); the generated
-# `*_spv.npk` files are then ordinary sources here, and `npkshader` is still not imported.
+# never a git URL (BUILD_REFERENCE.md section 1). This package needs, checked out next to it:
+#   npkvulkan  imported only by modules under src/vulkan
+#   nitpick    lib/nbridge.npk, through npkvulkan
+#   npkshader  to make src/vulkan/spirv again from the shaders; nothing of it is imported
+#   npkrender-fb  for the tests: its reference has the formulas that both renderers draw by
 [dependencies]
 
 # Compile, link, run, exit 0. Add a table for each suite as its directory gets its first test, not before.
@@ -39,3 +40,18 @@ lld-flags     = ["-static"]
 name  = "seed"
 stage = "program"
 path  = "src/seed"
+
+[[test]]
+name  = "suites"
+stage = "program"
+path  = "tests"
+
+# Same solver build and deterministic profile as the Nitpick toolchain.
+[verify]
+z3         = true
+z3-version = "4.16.0"
+z3-sha256  = "9a1657b3169fc8e60f1447ab11c0f26c3bae915b020485f19c8e4138c069bc3c"
+z3-options = ["smt.random_seed=0", "sat.random_seed=0", "rlimit=20000000", "lp.dio=false"]
+
+[verify.nikos]
+domain = "var-pack-dbm-congruence"

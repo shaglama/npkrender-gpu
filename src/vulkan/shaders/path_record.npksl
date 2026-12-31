@@ -1,0 +1,20 @@
+import paint::{Matrix};
+struct Path { at: vec2<i32>, texel: u32, size: u32, fill: u32, z: u32, bits: u32, ramp: u32, matrix: Matrix, focal: vec2<f32>, };
+struct Paths { list: array<Path>, };
+@group(2) @binding(0) var<storage, read> records: Paths;
+@group(2) @binding(3) var page: texture_2d<f32>;
+
+fn in_two(word: u32) -> vec2<i32> { return vec2<i32>(i32(word & 65535u), i32(word >> 16u)); }
+fn cover_at(i: vec2<i32>, first: vec2<i32>, size: vec2<i32>) -> f32 {
+    if i.x < 0 || i.y < 0 || i.x >= size.x || i.y >= size.y { return 0.0; }
+    return textureLoad(page, first + i, 0).r;
+}
+fn path_cover(p: vec2<f32>, first: vec2<i32>, size: vec2<i32>, whole: bool) -> f32 {
+    if whole { return cover_at(vec2<i32>(floor(p)), first, size); }
+    let q = p - 0.5;
+    let i = vec2<i32>(floor(q));
+    let f = fract(q);
+    let upper = mix(cover_at(i, first, size), cover_at(i + vec2<i32>(1, 0), first, size), f.x);
+    let lower = mix(cover_at(i + vec2<i32>(0, 1), first, size), cover_at(i + vec2<i32>(1, 1), first, size), f.x);
+    return mix(upper, lower, f.y);
+}

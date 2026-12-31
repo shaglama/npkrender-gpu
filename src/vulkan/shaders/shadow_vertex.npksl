@@ -1,0 +1,14 @@
+import base::{Placed, place, boxed};
+import shadow_record::{records, INSET, thrown};
+
+// Three sigmas away there is less than half of one of 255 left.
+@vertex
+fn main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> Placed {
+    let r = records.list[instance];
+    var box = boxed(r.box);
+    if (r.bits & INSET) == 0u {
+        let far = f32(max(r.sigma, 0)) * 3.0 / 64.0;
+        box = boxed(thrown(r)) + vec4<f32>(-far, -far, far, far);
+    }
+    return place(vertex, box, r.z, r.bits & 1023u, instance);
+}

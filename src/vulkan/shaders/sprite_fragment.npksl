@@ -1,0 +1,20 @@
+import base::{Placed, pixel, local, colour_of, fitting, boxed, edge_distance, covered, clip_cover};
+import sprite_record::{records, part_of, smooth_at, texel_of, SMOOTH};
+@group(2) @binding(2) var page: texture_2d<f32>;
+@group(2) @binding(4) var between: sampler;
+
+@fragment
+fn main(in: Placed) -> @location(0) vec4<f32> {
+    let r = records.list[in.record];
+    let p = local(in);
+    let box = boxed(r.box);
+    let radii = fitting(r.box, r.radii);
+    let size = vec2<f32>(textureDimensions(page, 0));
+    let part = part_of(r, size);
+    let at = mix(part.xy, part.zw, (p - box.xy) / max(box.zw - box.xy, vec2<f32>(0.000001)));
+    var color = vec4<f32>(0.0);
+    if (r.bits & SMOOTH) != 0u { color = textureSampleLevel(page, between, smooth_at(at, part) / size, 0.0); }
+    else { color = textureLoad(page, texel_of(at, part), 0); }
+    let cover = covered(edge_distance(p, box, radii, radii) * in.scale) * clip_cover(pixel(in.position));
+    return color * colour_of(r.tint) * (cover * in.opacity);
+}

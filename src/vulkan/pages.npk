@@ -1,0 +1,176 @@
+mod:pages;
+
+// The pictures that records take their pixels from. Each is an image of the device, whose place in a table and how often that was used make its number. What is destroyed is gone for the next description
+// at once, and for the device when no frame needs it any more.
+use "../../../npkvulkan/src/api/npkvulkan_api.npk".*;
+use "../contracts/gpu_types.npk".*;
+use "../contracts/slug_blob.npk".*;
+use "../plan/frame_validate.npk".*;
+
+// What an external image shows now.
+#[derive(Copy)]
+pub enum:ExternalKind = { Nothing; Picture; Video; };
+#[derive(Copy)]
+pub struct:ExternalSource = { ExternalKind:kind; int64:page; GpuVideoColor:color; };
+pub fixed ExternalSource:NO_SOURCE = ExternalSource{ kind: ExternalKind.Nothing, page: 0i64, color: USUAL_VIDEO };
+
+pub struct:GpuPages = {
+    GpuTables:tables;                       // what the check of descriptions sees
+    List<VkImageId>:images;                 // by the slots of pages
+    List<ExternalSource>:sources;           // and of external images
+    VkImageId:nothing;                      // one texel without a colour, for shaders that need a picture and don't look at it
+};
+pub func:no_pages = GpuPages() never fails {
+    pass GpuPages{ tables: raw no_tables(), images: raw list_init::<VkImageId>(16i64), sources: raw list_init::<ExternalSource>(4i64), nothing: VkImageId{ slot: 0i32, gen: 0u32 } };
+};
+
+func:vulkan_format = int64(GpuPageFormat:f) pure never fails {
+    pick (f) {
+        (GpuPageFormat.R8Unorm) { pass FORMAT_R8_UNORM; },
+        (GpuPageFormat.LcdBgra8, GpuPageFormat.Bgra8Premul) { pass FORMAT_B8G8R8A8_UNORM; },
+        (GpuPageFormat.SlugCurveRgba16i) { pass FORMAT_R16G16B16A16_SINT; },
+        (GpuPageFormat.SlugBandRg16u) { pass FORMAT_R16G16_UINT; },
+        (GpuPageFormat.Nv12) { pass FORMAT_NV12; },
+        (GpuPageFormat.P010) { pass FORMAT_P010; }
+    }
+};
+
+pub async func:furnish_pages = NIL(VulkanContext->:c, GpuPages->:p) {
+    VkImageId:m = relay (await vk_create_image(c, ImageDesc{ format: FORMAT_B8G8R8A8_UNORM, second_format: 0i64, width: 1i64, height: 1i64, levels: 1i64, usage: IMAGE_SAMPLED | IMAGE_COPY_TO }));
+    p.nothing = m;
+    relay (await vk_clear_image(c, m));
+    pass NIL;
+};
+
+// A page with nothing in it. Sides are 1 to what the device can hold; outlines need rows of 4,096 texels, and video even sides.
+pub async func:create_page = GpuPageId(VulkanContext->:c, GpuPages->:p, GpuPageFormat:format, int64:width, int64:height, int64:room, int64:first_turn) {
+    int64:most = c.link.driver.caps.max_image_side;
+    if ((width < 1i64) || (height < 1i64) || (width > most) || (height > most) || (width > 32768i64) || (height > 32768i64)) { fail EGpuRefused; }
+    bool:video = raw page_is_video(format);
+    if (video && (((width & 1i64) != 0i64) || ((height & 1i64) != 0i64))) { fail EGpuRefused; }
+    if (((format == GpuPageFormat.SlugCurveRgba16i) || (format == GpuPageFormat.SlugBandRg16u)) && (width != SLUG_ROW_TEXELS)) { fail EGpuRefused; }
+    int64:slot = 0i64;
+    while (slot < p.images.count) decreases (p.images.count - slot) { if (p.tables.pages[slot].id < 1i64) { break; } slot = slot + 1i64; }
+    if (slot >= room) { fail EGpuOutOfMemory; }
+    VkImageId:m = relay (await vk_create_image(c, ImageDesc{ format: raw vulkan_format(format), second_format: 0i64, width: width, height: height, levels: 1i64, usage: IMAGE_SAMPLED | IMAGE_COPY_TO }));
+    if (!video) { relay (await vk_clear_image(c, m)); }
+    int64:id = raw id_of(slot, first_turn);
+    if (slot < p.images.count) {
+        id = raw id_after(p.tables.pages[slot].id);
+        p.images[slot] = m;
+    }
+    else {
+        drop list_push(@p.images, m);
+        drop list_push(@p.tables.pages, GpuPageInfo{ id: 0i64, format: format, width: 0i64, height: 0i64 });
+    }
+    p.tables.pages[slot] = GpuPageInfo{ id: id, format: format, width: width, height: height };
+    pass GpuPageId{ id: id };
+};
+
+func:is_multiplied = bool(fixed uint8[]:row) never fails {
+    int64:i = 0i64;
+    while (i + 4i64 <= row.len) decreases (row.len - i) {
+        fixed uint8[]:t = row[i...(i + 4i64)];
+        uint8:a = t[3i64];
+        if ((t[0i64] > a) || (t[1i64] > a) || (t[2i64] > a)) { pass false; }
+        i = i + 4i64;
+    }
+    pass true;
+};
+
+// Texels for a part of a page, rows of them `stride` bytes apart. They are there for the next frame that is drawn. Colours have to be multiplied by alpha.
+pub async func:write_page = NIL(VulkanContext->:c, GpuPages->:p, GpuPageId:page, int64:x, int64:y, int64:width, int64:height, fixed uint8[]:bytes, int64:stride) {
+    GpuPageInfo:i = raw page_of(@p.tables, page.id);
+    if ((i.id == 0i64) || (raw page_is_video(i.format))) { fail EGpuRefused; }
+    if ((x < 0i64) || (y < 0i64) || (width < 1i64) || (height < 1i64) || (x > i.width) || (y > i.height) || (width > i.width - x) || (height > i.height - y)) { fail EGpuRefused; }
+    int64:row = width * (raw page_texel_bytes(i.format));
+    if ((stride < row) || (stride > 1073741824i64) || (bytes.len < ((height - 1i64) * stride) + row)) { fail EGpuRefused; }
+    if (i.format == GpuPageFormat.Bgra8Premul) {
+        int64:k = 0i64;
+        while (k < height) decreases (height - k) { if (!(raw is_multiplied(bytes[(k * stride)...((k * stride) + row)]))) { fail EGpuRefused; } k = k + 1i64; }
+    }
+    relay (await vk_upload_image_region(c, p.images[raw slot_of(i.id)], 0i64, x, y, width, height, bytes, stride));
+    pass NIL;
+};
+// All of one of the two planes of a frame of video: 1 is brightness, 2 the colours, two numbers for each pixel of half the size.
+pub async func:write_plane = NIL(VulkanContext->:c, GpuPages->:p, GpuPageId:page, int64:plane, fixed uint8[]:bytes, int64:stride) {
+    GpuPageInfo:i = raw page_of(@p.tables, page.id);
+    if ((i.id == 0i64) || (!(raw page_is_video(i.format))) || (plane < 1i64) || (plane > 2i64)) { fail EGpuRefused; }
+    int64:row = i.width * (raw page_texel_bytes(i.format));
+    if ((stride < row) || (stride > 1073741824i64) || (bytes.len < (((i.height / plane) - 1i64) * stride) + row)) { fail EGpuRefused; }
+    relay (await vk_upload_plane(c, p.images[raw slot_of(i.id)], plane, bytes, stride));
+    pass NIL;
+};
+pub func:destroy_page = bool(VulkanContext->:c, GpuPages->:p, GpuPageId:page) never fails {
+    GpuPageInfo:i = raw page_of(@p.tables, page.id);
+    if (i.id == 0i64) { pass false; }
+    int64:slot = raw slot_of(i.id);
+    discard(raw vk_destroy_image(c, p.images[slot]));
+    p.tables.pages[slot].id = 0i64 - i.id;
+    pass true;
+};
+
+// The handle of a page that a good description names, or that of the empty one.
+pub func:page_image = int64(GpuPages->:p, int64:id) never fails {
+    GpuPageInfo:i = raw page_of(@p.tables, id);
+    pass (raw image_handle(is (i.id == 0i64) : p.nothing : p.images[raw slot_of(i.id)]));
+};
+
+// --- External images: a number that stays while what it shows changes
+
+pub func:create_external = GpuExternalId(GpuPages->:p, int64:room, int64:first_turn) {
+    int64:slot = 0i64;
+    while (slot < p.sources.count) decreases (p.sources.count - slot) { if (p.tables.externals[slot] < 1i64) { break; } slot = slot + 1i64; }
+    if (slot >= room) { fail EGpuOutOfMemory; }
+    int64:id = raw id_of(slot, first_turn);
+    if (slot < p.sources.count) {
+        id = raw id_after(p.tables.externals[slot]);
+        p.tables.externals[slot] = id;
+        p.sources[slot] = NO_SOURCE;
+    }
+    else {
+        drop list_push(@p.tables.externals, id);
+        drop list_push(@p.sources, NO_SOURCE);
+    }
+    pass GpuExternalId{ id: id };
+};
+func:external_place = int64(GpuPages->:p, int64:id) never fails {
+    int64:slot = raw slot_of(id);
+    if ((id < 1i64) || (slot >= p.sources.count)) { pass -1i64; }
+    pass (is (p.tables.externals[slot] == id) : slot : -1i64);
+};
+// The page that it shows from now on, or none. How its colours are meant matters for video only.
+pub func:set_external = bool(GpuPages->:p, GpuExternalId:id, GpuPageId:page, GpuVideoColor:color) never fails {
+    int64:slot = raw external_place(p, id.id);
+    if (slot < 0i64) { pass false; }
+    if (page.id == 0i64) { p.sources[slot] = NO_SOURCE; pass true; }
+    GpuPageInfo:i = raw page_of(@p.tables, page.id);
+    if (i.id == 0i64) { pass false; }
+    if ((!(raw page_is_video(i.format))) && (i.format != GpuPageFormat.Bgra8Premul)) { pass false; }
+    p.sources[slot] = ExternalSource{ kind: is (raw page_is_video(i.format)) : ExternalKind.Video : ExternalKind.Picture, page: page.id, color: color };
+    pass true;
+};
+pub func:destroy_external = bool(GpuPages->:p, GpuExternalId:id) never fails {
+    int64:slot = raw external_place(p, id.id);
+    if (slot < 0i64) { pass false; }
+    p.tables.externals[slot] = 0i64 - id.id;
+    p.sources[slot] = NO_SOURCE;
+    pass true;
+};
+// What it shows now. A page that is gone by now is nothing.
+pub func:external_source = ExternalSource(GpuPages->:p, int64:id) never fails {
+    int64:slot = raw external_place(p, id);
+    if (slot < 0i64) { pass NO_SOURCE; }
+    ExternalSource:s = p.sources[slot];
+    pass (is ((raw page_of(@p.tables, s.page)).id == 0i64) : NO_SOURCE : s);
+};
+pub func:video_rows = uint32[12](GpuPages->:p, ExternalSource:s) never fails {
+    GpuPageInfo:i = raw page_of(@p.tables, s.page);
+    pass (raw ycbcr_rows(raw ycbcr_of(i.format, s.color)));
+};
+func:ycbcr_of = YcbcrDesc(GpuPageFormat:f, GpuVideoColor:c) pure never fails {
+    YcbcrMatrix:m = YcbcrMatrix.Bt709;
+    if (c.matrix == GpuVideoMatrix.Bt601) { m = YcbcrMatrix.Bt601; }
+    if (c.matrix == GpuVideoMatrix.Bt2020) { m = YcbcrMatrix.Bt2020; }
+    pass YcbcrDesc{ format: is (f == GpuPageFormat.P010) : FORMAT_P010 : FORMAT_NV12, matrix: m, full_range: c.full_range, between_x: c.center_x, between_y: c.center_y, linear: true };
+};

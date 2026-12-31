@@ -1,0 +1,109 @@
+mod:desc;
+
+// Descriptions of frames as tests/frames.py writes them: numbers of 64 bits, given to the library's own functions.
+use "../src/contracts/gpu_types.npk".*;
+use "../src/contracts/gpu_records.npk".*;
+use "./words.npk".*;
+
+pub struct:In = { int64:at; };
+pub func:next = int64(fixed uint8[]:b, In->:i) never fails { int64:v = raw get64(b, i.at); i.at = i.at + 8i64; pass v; };
+
+pub func:rect = RectPx(fixed uint8[]:b, In->:i) never fails { int64:x0 = raw next(b, i); int64:y0 = raw next(b, i); int64:x1 = raw next(b, i); int64:y1 = raw next(b, i); pass RectPx{ x0: x0, y0: y0, x1: x1, y1: y1 }; };
+func:box = RectQ6(fixed uint8[]:b, In->:i) never fails { RectPx:r = raw rect(b, i); pass RectQ6{ x0: r.x0, y0: r.y0, x1: r.x1, y1: r.y1 }; };
+func:corners = CornersQ6(fixed uint8[]:b, In->:i) never fails { RectPx:r = raw rect(b, i); pass CornersQ6{ top_left: r.x0, top_right: r.y0, bottom_right: r.x1, bottom_left: r.y1 }; };
+func:color = uint32(fixed uint8[]:b, In->:i) never fails { pass ((raw next(b, i)) =>! uint32); };
+func:flag = bool(fixed uint8[]:b, In->:i) never fails { pass ((raw next(b, i)) != 0i64); };
+func:paint_kind = GpuPaintKind(int64:k) pure never fails {
+    pick (k) { (0i64) { pass GpuPaintKind.Solid; }, (1i64) { pass GpuPaintKind.Linear; }, (2i64) { pass GpuPaintKind.Radial; }, (*) { pass GpuPaintKind.Conic; } }
+};
+func:extend_kind = GpuExtend(int64:k) pure never fails { pick (k) { (0i64) { pass GpuExtend.Pad; }, (1i64) { pass GpuExtend.Repeat; }, (*) { pass GpuExtend.Reflect; } } };
+func:batch_kind = GpuBatchKind(int64:k) pure never fails {
+    pick (k) {
+        (0i64) { pass GpuBatchKind.Opaque; }, (1i64) { pass GpuBatchKind.RRect; }, (2i64) { pass GpuBatchKind.Shadow; }, (3i64) { pass GpuBatchKind.Glyph; }, (4i64) { pass GpuBatchKind.Sprite; },
+        (5i64) { pass GpuBatchKind.External; }, (6i64) { pass GpuBatchKind.Path; }, (7i64) { pass GpuBatchKind.Slug; }, (8i64) { pass GpuBatchKind.Custom; }, (9i64) { pass GpuBatchKind.Layer; },
+        (10i64) { pass GpuBatchKind.LayerMask; }, (*) { pass GpuBatchKind.PathMask; }
+    }
+};
+func:blend_kind = GpuBlend(int64:k) pure never fails {
+    pick (k) {
+        (0i64) { pass GpuBlend.SrcOver; }, (1i64) { pass GpuBlend.Multiply; }, (2i64) { pass GpuBlend.Screen; }, (3i64) { pass GpuBlend.Overlay; }, (4i64) { pass GpuBlend.Darken; },
+        (5i64) { pass GpuBlend.Lighten; }, (6i64) { pass GpuBlend.ColorDodge; }, (7i64) { pass GpuBlend.ColorBurn; }, (8i64) { pass GpuBlend.HardLight; }, (9i64) { pass GpuBlend.SoftLight; },
+        (10i64) { pass GpuBlend.Difference; }, (11i64) { pass GpuBlend.Exclusion; }, (12i64) { pass GpuBlend.Hue; }, (13i64) { pass GpuBlend.Saturation; }, (14i64) { pass GpuBlend.Color; },
+        (15i64) { pass GpuBlend.Luminosity; }, (*) { pass GpuBlend.Plus; }
+    }
+};
+
+func:paint = GpuPaint(fixed uint8[]:b, In->:i) never fails {
+    int64[13]:v = [];
+    int64:k = 0i64;
+    while (k < 13i64) decreases (13i64 - k) { v[k] = raw next(b, i); k = k + 1i64; }
+    pass GpuPaint{ kind: raw paint_kind(v[0i64]), extend: raw extend_kind(v[1i64]), color: v[2i64] =>! uint32, ramp_x: v[3i64], ramp_y: v[4i64], xx: v[5i64], yx: v[6i64], dx: v[7i64],
+                   xy: v[8i64], yy: v[9i64], dy: v[10i64], focal_x: v[11i64], focal_r: v[12i64] };
+};
+
+// Everything up to a 0. A description that was used before is empty first.
+pub func:read_desc = NIL(fixed uint8[]:b, In->:i, GpuFrameDesc->:d) never fails {
+    drop clear_desc(d);
+    while (i.at + 8i64 <= b.len) unbounded {
+        int64:op = raw next(b, i);
+        if (op == 0i64) { pass NIL; }
+        // Constructors take their fields in the order in which they are written here
+        if (op == 1i64) { d.repaint = raw rect(b, i); d.clear_color = raw color(b, i); }
+        else if (op == 2i64) {
+            discard(raw add_layer(d, GpuLayer{ parent: raw next(b, i), bounds: raw rect(b, i), opacity: raw next(b, i), blend: raw blend_kind(raw next(b, i)), sigma: raw next(b, i), tint: raw color(b, i) }));
+        }
+        else if (op == 3i64) {
+            discard(raw add_batch(d, GpuBatch{ kind: raw batch_kind(raw next(b, i)), layer: raw next(b, i), first: raw next(b, i), count: raw next(b, i), scissor: raw rect(b, i), clipped: raw flag(b, i),
+                                               clip: raw box(b, i), clip_radii: raw corners(b, i), page_a: raw next(b, i), page_b: raw next(b, i), external: raw next(b, i), custom: raw next(b, i),
+                                               child: raw next(b, i), z: raw next(b, i), linear: raw flag(b, i), luminance: raw flag(b, i) }));
+        }
+        else if (op == 4i64) {
+            discard(raw add_slot(d, GpuSlot{ xx: raw next(b, i), yx: raw next(b, i), xy: raw next(b, i), yy: raw next(b, i), dx: raw next(b, i), dy: raw next(b, i), opacity: raw next(b, i) }));
+        }
+        else if (op == 5i64) { discard(raw add_opaque(d, GpuOpaque{ box: raw rect(b, i), color: raw color(b, i), z: raw next(b, i), slot: raw next(b, i) })); }
+        else if (op == 6i64) {
+            RectQ6:where_to = raw box(b, i);
+            CornersQ6:radii = raw corners(b, i);
+            RectPx:s = raw rect(b, i);
+            discard(raw add_rrect(d, GpuRRect{ box: where_to, radii: radii, border: SidesQ6{ top: s.x0, right: s.y0, bottom: s.x1, left: s.y1 }, border_color: raw color(b, i), paint: raw paint(b, i),
+                                               z: raw next(b, i), slot: raw next(b, i) }));
+        }
+        else if (op == 7i64) {
+            discard(raw add_shadow(d, GpuShadow{ box: raw box(b, i), radii: raw corners(b, i), dx: raw next(b, i), dy: raw next(b, i), spread: raw next(b, i), sigma: raw next(b, i), color: raw color(b, i),
+                                                 inset: raw flag(b, i), z: raw next(b, i), slot: raw next(b, i) }));
+        }
+        else if (op == 8i64) {
+            discard(raw add_glyph(d, GpuGlyph{ x: raw next(b, i), y: raw next(b, i), from_x: raw next(b, i), from_y: raw next(b, i), width: raw next(b, i), height: raw next(b, i), color: raw color(b, i),
+                                               z: raw next(b, i), slot: raw next(b, i) }));
+        }
+        else if (op == 9i64) {
+            discard(raw add_sprite(d, GpuSprite{ box: raw box(b, i), from_x0: raw next(b, i), from_y0: raw next(b, i), from_x1: raw next(b, i), from_y1: raw next(b, i), radii: raw corners(b, i),
+                                                 tint: raw color(b, i), smooth: raw flag(b, i), z: raw next(b, i), slot: raw next(b, i) }));
+        }
+        else if (op == 10i64) {
+            discard(raw add_path(d, GpuPath{ x: raw next(b, i), y: raw next(b, i), from_x: raw next(b, i), from_y: raw next(b, i), width: raw next(b, i), height: raw next(b, i), paint: raw paint(b, i),
+                                             z: raw next(b, i), slot: raw next(b, i) }));
+        }
+        else if (op == 11i64) {
+            discard(raw add_slug(d, GpuSlug{ x0: raw next(b, i), y0: raw next(b, i), x1: raw next(b, i), y1: raw next(b, i), xx: raw next(b, i), yx: raw next(b, i), xy: raw next(b, i), yy: raw next(b, i),
+                                             dx: raw next(b, i), dy: raw next(b, i), bands_at: raw next(b, i), bands_x: raw next(b, i), bands_y: raw next(b, i), curves_at: raw next(b, i),
+                                             even_odd: raw flag(b, i), color: raw color(b, i), z: raw next(b, i), slot: raw next(b, i) }));
+        }
+        else if (op == 12i64) {
+            discard(raw add_custom(d, GpuCustom{ box: raw rect(b, i), params_at: raw next(b, i), params_bytes: raw next(b, i), time_us: raw next(b, i), z: raw next(b, i) }));
+        }
+        else if (op == 13i64) {
+            int64:n = raw next(b, i);
+            discard(raw add_params(d, b[i.at...(i.at + n)]));
+            i.at = i.at + ((n + 7i64) & ~7i64);
+        }
+        else {                      // a word of its own, to spoil a list
+            uint32:w = raw color(b, i);
+            pick (op) {
+                (14i64) { drop list_push(@d.slots, w); }, (15i64) { drop list_push(@d.opaques, w); }, (16i64) { drop list_push(@d.rrects, w); }, (17i64) { drop list_push(@d.shadows, w); },
+                (18i64) { drop list_push(@d.glyphs, w); }, (19i64) { drop list_push(@d.sprites, w); }, (20i64) { drop list_push(@d.paths, w); }, (*) { drop list_push(@d.slugs, w); }
+            }
+        }
+    }
+    pass NIL;
+};

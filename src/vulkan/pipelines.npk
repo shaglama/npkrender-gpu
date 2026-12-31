@@ -1,0 +1,232 @@
+mod:pipelines;
+
+// All pipelines that there are: one for each way to draw, all made before the first frame, so that nothing is compiled while one waits; and those for shaders of widgets, which their owners have made between
+// frames.
+use "../../../npkvulkan/src/api/npkvulkan_api.npk".*;
+use "../contracts/gpu_types.npk".*;
+use "../plan/frame_validate.npk".*;
+use "./spirv/backdrop_fragment_spv.npk".*;
+use "./spirv/blend_fragment_spv.npk".*;
+use "./spirv/curve_fragment_spv.npk".*;
+use "./spirv/custom_vertex_spv.npk".*;
+use "./spirv/glyph_fragment_spv.npk".*;
+use "./spirv/glyph_three_fragment_spv.npk".*;
+use "./spirv/glyph_vertex_spv.npk".*;
+use "./spirv/layer_fragment_spv.npk".*;
+use "./spirv/mask_fragment_spv.npk".*;
+use "./spirv/opaque_fragment_spv.npk".*;
+use "./spirv/opaque_vertex_spv.npk".*;
+use "./spirv/path_fragment_spv.npk".*;
+use "./spirv/path_mask_fragment_spv.npk".*;
+use "./spirv/path_vertex_spv.npk".*;
+use "./spirv/quad_vertex_spv.npk".*;
+use "./spirv/reduce_fragment_spv.npk".*;
+use "./spirv/rrect_fragment_spv.npk".*;
+use "./spirv/rrect_vertex_spv.npk".*;
+use "./spirv/shadow_fragment_spv.npk".*;
+use "./spirv/shadow_vertex_spv.npk".*;
+use "./spirv/slug_fragment_spv.npk".*;
+use "./spirv/slug_vertex_spv.npk".*;
+use "./spirv/sprite_fragment_spv.npk".*;
+use "./spirv/sprite_vertex_spv.npk".*;
+use "./spirv/tint_fragment_spv.npk".*;
+use "./spirv/video_fragment_spv.npk".*;
+
+// In the order in which they are made: what every window has comes first. `Light` is blending in linear light, through the second format of the image.
+#[derive(Copy)]
+pub enum:GpuPipe = {
+    Opaque; RRect; GlyphLight; GlyphThree; Sprite; Shadow; Layer; Glyph; Path; SlugLight; Slug; Mask; PathMask; Blend; Tint; Backdrop; Reduce; Curve; Video;
+};
+pub fixed int64:PIPES = 19i64;
+pub func:pipe_at = GpuPipe(int64:i) pure never fails {
+    pick (i) {
+        (0i64) { pass GpuPipe.Opaque; }, (1i64) { pass GpuPipe.RRect; }, (2i64) { pass GpuPipe.GlyphLight; }, (3i64) { pass GpuPipe.GlyphThree; }, (4i64) { pass GpuPipe.Sprite; },
+        (5i64) { pass GpuPipe.Shadow; }, (6i64) { pass GpuPipe.Layer; }, (7i64) { pass GpuPipe.Glyph; }, (8i64) { pass GpuPipe.Path; }, (9i64) { pass GpuPipe.SlugLight; }, (10i64) { pass GpuPipe.Slug; },
+        (11i64) { pass GpuPipe.Mask; }, (12i64) { pass GpuPipe.PathMask; }, (13i64) { pass GpuPipe.Blend; }, (14i64) { pass GpuPipe.Tint; }, (15i64) { pass GpuPipe.Backdrop; }, (16i64) { pass GpuPipe.Reduce; },
+        (17i64) { pass GpuPipe.Curve; }, (*) { pass GpuPipe.Video; }
+    }
+};
+
+// What the shaders of a pipeline read, all of which is pushed before anything is drawn: the bits are bindings of set 2.
+pub fixed int64:NEEDS_RECORDS = 1i64;
+pub fixed int64:NEEDS_SLOTS = 2i64;
+pub fixed int64:NEEDS_A = 4i64;             // the first picture
+pub fixed int64:NEEDS_B = 8i64;
+pub fixed int64:NEEDS_SAMPLER = 16i64;
+pub fixed int64:LAYOUTS = 32i64;
+pub func:pipe_needs = int64(GpuPipe:p) pure never fails {
+    pick (p) {
+        (GpuPipe.Opaque, GpuPipe.Shadow) { pass 3i64; },
+        (GpuPipe.RRect, GpuPipe.GlyphLight, GpuPipe.GlyphThree, GpuPipe.Glyph) { pass 7i64; },
+        (GpuPipe.Sprite) { pass 23i64; },
+        (GpuPipe.Path, GpuPipe.SlugLight, GpuPipe.Slug) { pass 15i64; },
+        (GpuPipe.Video) { pass 31i64; },
+        (GpuPipe.PathMask) { pass 11i64; },
+        (GpuPipe.Layer, GpuPipe.Mask, GpuPipe.Reduce, GpuPipe.Curve) { pass 4i64; },
+        (GpuPipe.Blend, GpuPipe.Backdrop) { pass 12i64; },
+        (GpuPipe.Tint) { pass 0i64; }
+    }
+};
+
+#[derive(Copy)]
+struct:CustomPipeline = { VkPipelineId:pipeline; GpuCustomInfo:info; };            // the id is less than 1 for a place that is free, as elsewhere
+pub struct:GpuPipelines = {
+    int64[32]:layouts;                  // handles, by what is needed
+    int64:custom_layout;
+    int64[19]:made;
+    int64:count;
+    List<CustomPipeline>:customs;       // by the slots of their ids
+};
+pub func:no_pipelines = GpuPipelines() never fails { pass GpuPipelines{ layouts: [], custom_layout: 0i64, made: [], count: 0i64, customs: raw list_init::<CustomPipeline>(4i64) }; };
+
+func:words = List<uint32>(fixed uint32[]:s) never fails {
+    List<uint32>:l = raw list_init::<uint32>(s.len);
+    int64:i = 0i64;
+    while (i < s.len) decreases (s.len - i) { drop list_push(@l, s[i]); i = i + 1i64; }
+    pass (move(l));
+};
+
+fixed int64:PUSH_BYTES = 128i64;
+async func:layout_for = int64(VulkanContext->:c, GpuPipelines->:p, int64:needs) {
+    if (p.layouts[needs] != 0i64) { pass p.layouts[needs]; }
+    LayoutDesc:l = raw layout_desc(PUSH_BYTES, IN_VERTEX | IN_FRAGMENT, false);
+    int64:i = 0i64;
+    while (i < 5i64) decreases (5i64 - i) {
+        if ((needs & (1i64 << i)) != 0i64) {
+            discard(raw add_binding(@l, i, is (i < 2i64) : TYPE_STORAGE : (is (i < 4i64) : TYPE_SAMPLED_IMAGE : TYPE_SAMPLER), is (i < 2i64) : IN_VERTEX | IN_FRAGMENT : IN_FRAGMENT));
+        }
+        i = i + 1i64;
+    }
+    VkLayoutId:id = relay (await vk_create_layout(c, @l));
+    int64:h = raw layout_handle(id);
+    p.layouts[needs] = h;
+    pass h;
+};
+
+func:describe = GraphicsPipelineDesc(GpuPipe:p, int64:layout) never fails {
+    int64:usual = FORMAT_B8G8R8A8_UNORM;
+    int64:light = FORMAT_B8G8R8A8_SRGB;
+    pick (p) {
+        (GpuPipe.Opaque) { pass raw quad_pipeline(layout, raw words(OPAQUE_VERTEX_SPV[0i64...OPAQUE_VERTEX_SPV.len]), raw words(OPAQUE_FRAGMENT_SPV[0i64...OPAQUE_FRAGMENT_SPV.len]), usual, BLEND_NONE); },
+        (GpuPipe.RRect) { pass raw quad_pipeline(layout, raw words(RRECT_VERTEX_SPV[0i64...RRECT_VERTEX_SPV.len]), raw words(RRECT_FRAGMENT_SPV[0i64...RRECT_FRAGMENT_SPV.len]), usual, BLEND_OVER); },
+        (GpuPipe.Shadow) { pass raw quad_pipeline(layout, raw words(SHADOW_VERTEX_SPV[0i64...SHADOW_VERTEX_SPV.len]), raw words(SHADOW_FRAGMENT_SPV[0i64...SHADOW_FRAGMENT_SPV.len]), usual, BLEND_OVER); },
+        (GpuPipe.GlyphLight) { pass raw quad_pipeline(layout, raw words(GLYPH_VERTEX_SPV[0i64...GLYPH_VERTEX_SPV.len]), raw words(GLYPH_FRAGMENT_SPV[0i64...GLYPH_FRAGMENT_SPV.len]), light, BLEND_OVER); },
+        (GpuPipe.GlyphThree) {
+            pass raw quad_pipeline(layout, raw words(GLYPH_VERTEX_SPV[0i64...GLYPH_VERTEX_SPV.len]), raw words(GLYPH_THREE_FRAGMENT_SPV[0i64...GLYPH_THREE_FRAGMENT_SPV.len]), light, BLEND_TWO_COLORS);
+        },
+        (GpuPipe.Glyph) { pass raw quad_pipeline(layout, raw words(GLYPH_VERTEX_SPV[0i64...GLYPH_VERTEX_SPV.len]), raw words(GLYPH_FRAGMENT_SPV[0i64...GLYPH_FRAGMENT_SPV.len]), usual, BLEND_OVER); },
+        (GpuPipe.Sprite) { pass raw quad_pipeline(layout, raw words(SPRITE_VERTEX_SPV[0i64...SPRITE_VERTEX_SPV.len]), raw words(SPRITE_FRAGMENT_SPV[0i64...SPRITE_FRAGMENT_SPV.len]), usual, BLEND_OVER); },
+        (GpuPipe.Video) { pass raw quad_pipeline(layout, raw words(SPRITE_VERTEX_SPV[0i64...SPRITE_VERTEX_SPV.len]), raw words(VIDEO_FRAGMENT_SPV[0i64...VIDEO_FRAGMENT_SPV.len]), usual, BLEND_OVER); },
+        (GpuPipe.Path) { pass raw quad_pipeline(layout, raw words(PATH_VERTEX_SPV[0i64...PATH_VERTEX_SPV.len]), raw words(PATH_FRAGMENT_SPV[0i64...PATH_FRAGMENT_SPV.len]), usual, BLEND_OVER); },
+        (GpuPipe.SlugLight) { pass raw quad_pipeline(layout, raw words(SLUG_VERTEX_SPV[0i64...SLUG_VERTEX_SPV.len]), raw words(SLUG_FRAGMENT_SPV[0i64...SLUG_FRAGMENT_SPV.len]), light, BLEND_OVER); },
+        (GpuPipe.Slug) { pass raw quad_pipeline(layout, raw words(SLUG_VERTEX_SPV[0i64...SLUG_VERTEX_SPV.len]), raw words(SLUG_FRAGMENT_SPV[0i64...SLUG_FRAGMENT_SPV.len]), usual, BLEND_OVER); },
+        (GpuPipe.Layer) { pass raw quad_pipeline(layout, raw words(QUAD_VERTEX_SPV[0i64...QUAD_VERTEX_SPV.len]), raw words(LAYER_FRAGMENT_SPV[0i64...LAYER_FRAGMENT_SPV.len]), usual, BLEND_OVER); },
+        (GpuPipe.Blend) { pass raw quad_pipeline(layout, raw words(QUAD_VERTEX_SPV[0i64...QUAD_VERTEX_SPV.len]), raw words(BLEND_FRAGMENT_SPV[0i64...BLEND_FRAGMENT_SPV.len]), usual, BLEND_NONE); },
+        (GpuPipe.Mask) { pass raw quad_pipeline(layout, raw words(QUAD_VERTEX_SPV[0i64...QUAD_VERTEX_SPV.len]), raw words(MASK_FRAGMENT_SPV[0i64...MASK_FRAGMENT_SPV.len]), usual, BLEND_CLEAR); },
+        (GpuPipe.PathMask) { pass raw quad_pipeline(layout, raw words(QUAD_VERTEX_SPV[0i64...QUAD_VERTEX_SPV.len]), raw words(PATH_MASK_FRAGMENT_SPV[0i64...PATH_MASK_FRAGMENT_SPV.len]), usual, BLEND_CLEAR); },
+        (GpuPipe.Tint) { pass raw quad_pipeline(layout, raw words(QUAD_VERTEX_SPV[0i64...QUAD_VERTEX_SPV.len]), raw words(TINT_FRAGMENT_SPV[0i64...TINT_FRAGMENT_SPV.len]), usual, BLEND_OVER); },
+        (GpuPipe.Backdrop) { pass raw quad_pipeline(layout, raw words(QUAD_VERTEX_SPV[0i64...QUAD_VERTEX_SPV.len]), raw words(BACKDROP_FRAGMENT_SPV[0i64...BACKDROP_FRAGMENT_SPV.len]), usual, BLEND_NONE); },
+        (GpuPipe.Reduce) { pass raw quad_pipeline(layout, raw words(QUAD_VERTEX_SPV[0i64...QUAD_VERTEX_SPV.len]), raw words(REDUCE_FRAGMENT_SPV[0i64...REDUCE_FRAGMENT_SPV.len]), CELL_FORMAT, BLEND_NONE); },
+        (GpuPipe.Curve) { pass raw quad_pipeline(layout, raw words(QUAD_VERTEX_SPV[0i64...QUAD_VERTEX_SPV.len]), raw words(CURVE_FRAGMENT_SPV[0i64...CURVE_FRAGMENT_SPV.len]), CELL_FORMAT, BLEND_NONE); }
+    }
+};
+pub fixed int64:CELL_FORMAT = 97i64;            // FORMAT_R16G16B16A16_SFLOAT: the steps of a blur have more than 8 bits
+
+// Makes the next one. True when that was the last.
+pub async func:make_next_pipeline = bool(VulkanContext->:c, GpuPipelines->:p) {
+    if (p.count >= PIPES) { pass true; }
+    GpuPipe:which = raw pipe_at(p.count);
+    int64:layout = relay (await layout_for(c, p, raw pipe_needs(which)));
+    GraphicsPipelineDesc:d = raw describe(which, layout);
+    bool:of_cells = ((which == GpuPipe.Reduce) || (which == GpuPipe.Curve));
+    bool:tested = ((which != GpuPipe.Mask) && (which != GpuPipe.PathMask));         // a mask is for all of its layer, whatever is in front
+    if (!of_cells) {
+        d.depth = FORMAT_D32_SFLOAT;
+        if (tested) { d.compare = COMPARE_GREATER_EQUAL; }
+        if (which == GpuPipe.Opaque) { d.flags = d.flags | PIPE_DEPTH_WRITE; }
+    }
+    VkPipelineId:id = relay (await vk_create_pipeline(c, @d));
+    p.made[p.count] = raw pipeline_handle(id);
+    p.count = p.count + 1i64;
+    pass (p.count >= PIPES);
+};
+
+// Which one draws glyphs. Without two colours for blending a page for three stripes gives one number for each pixel.
+pub func:glyph_pipe = GpuPipe(bool:linear, bool:three, bool:dual_source) pure never fails {
+    if (!linear) { pass GpuPipe.Glyph; }
+    pass (is (three && dual_source) : GpuPipe.GlyphThree : GpuPipe.GlyphLight);
+};
+
+// --- Shaders of widgets
+
+pub fixed int64:MOST_PARAMS = 1024i64;          // bytes
+
+async func:compile_custom = VkPipelineId(VulkanContext->:c, GpuPipelines->:p, fixed uint32[]:shader) {
+    if (p.custom_layout == 0i64) {
+        LayoutDesc:l = raw layout_desc(16i64, IN_VERTEX | IN_FRAGMENT, false);
+        VkLayoutId:id = relay (await vk_create_layout(c, @l));
+        p.custom_layout = raw layout_handle(id);
+    }
+    GraphicsPipelineDesc:d = raw quad_pipeline(p.custom_layout, raw words(CUSTOM_VERTEX_SPV[0i64...CUSTOM_VERTEX_SPV.len]), raw words(shader), FORMAT_B8G8R8A8_UNORM, BLEND_OVER);
+    d.depth = FORMAT_D32_SFLOAT;
+    d.compare = COMPARE_GREATER_EQUAL;
+    if ((raw vk_pipeline_fault(c, @d)) != PipelineFault.None) { fail EGpuRefused; }
+    pass (relay (await vk_create_pipeline(c, @d)));
+};
+func:params_are_good = bool(int64:bytes) pure never fails { pass ((bytes >= 0i64) && (bytes <= MOST_PARAMS) && ((bytes & 3i64) == 0i64)); };
+
+// `shader` is what npkshader makes of a `@gui_fragment`: SPIR-V whose fragment stage is called main, with 12 bytes of push constants, and its parameters as set 0, binding 0. EGpuRefused when it isn't one.
+pub async func:create_custom = GpuCustomId(VulkanContext->:c, GpuPipelines->:p, fixed uint32[]:shader, int64:params_bytes, int64:room, int64:first_turn) {
+    if ((shader.len < 5i64) || (!(raw params_are_good(params_bytes)))) { fail EGpuRefused; }
+    int64:slot = 0i64;
+    while (slot < p.customs.count) decreases (p.customs.count - slot) { CustomPipeline:o = p.customs[slot]; if (o.info.id < 1i64) { break; } slot = slot + 1i64; }
+    if (slot >= room) { fail EGpuOutOfMemory; }
+    VkPipelineId:made = relay (await compile_custom(c, p, shader));
+    int64:id = raw id_of(slot, first_turn);
+    if (slot < p.customs.count) {
+        CustomPipeline:o = p.customs[slot];
+        id = raw id_after(o.info.id);
+        p.customs[slot] = CustomPipeline{ pipeline: made, info: GpuCustomInfo{ id: id, params_bytes: params_bytes } };
+    }
+    else { drop list_push(@p.customs, CustomPipeline{ pipeline: made, info: GpuCustomInfo{ id: id, params_bytes: params_bytes } }); }
+    pass GpuCustomId{ id: id };
+};
+
+func:custom_place = int64(GpuPipelines->:p, int64:id) never fails {
+    int64:slot = raw slot_of(id);
+    if ((id < 1i64) || (slot >= p.customs.count)) { pass -1i64; }
+    CustomPipeline:o = p.customs[slot];
+    pass (is (o.info.id == id) : slot : -1i64);
+};
+pub func:custom_pipeline = int64(GpuPipelines->:p, int64:id) never fails {
+    int64:slot = raw custom_place(p, id);
+    if (slot < 0i64) { pass 0i64; }
+    CustomPipeline:o = p.customs[slot];
+    pass (raw pipeline_handle(o.pipeline));
+};
+
+// Another shader under the same number, for descriptions that are kept. The one before is there until the new one is good.
+pub async func:replace_custom = NIL(VulkanContext->:c, GpuPipelines->:p, GpuCustomId:id, fixed uint32[]:shader, int64:params_bytes) {
+    int64:slot = raw custom_place(p, id.id);
+    if ((slot < 0i64) || (shader.len < 5i64) || (!(raw params_are_good(params_bytes)))) { fail EGpuRefused; }
+    VkPipelineId:made = relay (await compile_custom(c, p, shader));
+    CustomPipeline:o = p.customs[slot];
+    discard(raw vk_destroy_pipeline(c, o.pipeline));
+    p.customs[slot] = CustomPipeline{ pipeline: made, info: GpuCustomInfo{ id: id.id, params_bytes: params_bytes } };
+    pass NIL;
+};
+pub func:destroy_custom = bool(VulkanContext->:c, GpuPipelines->:p, GpuCustomId:id) never fails {
+    int64:slot = raw custom_place(p, id.id);
+    if (slot < 0i64) { pass false; }
+    CustomPipeline:o = p.customs[slot];
+    discard(raw vk_destroy_pipeline(c, o.pipeline));
+    o.info.id = 0i64 - id.id;
+    p.customs[slot] = o;
+    pass true;
+};
+// What there is at the place with this number, for the check of descriptions.
+pub func:custom_info = GpuCustomInfo(GpuPipelines->:p, int64:slot) never fails {
+    if ((slot < 0i64) || (slot >= p.customs.count)) { pass GpuCustomInfo{ id: 0i64, params_bytes: 0i64 }; }
+    CustomPipeline:o = p.customs[slot];
+    pass o.info;
+};

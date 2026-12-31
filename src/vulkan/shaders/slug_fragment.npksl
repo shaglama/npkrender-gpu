@@ -1,0 +1,107 @@
+// Draws an outline from its curves, after Eric Lengyel, "GPU-Centered Font Rendering Directly from Glyph Outlines", Journal of Computer Graphics Techniques 6(2), 2017. The layout of both pages is
+// described in src/contracts/slug_blob.npk.
+import base::{Placed, pixel, local, colour_of, light_of, clip_cover, draw, LINEAR};
+import slug_record::{records};
+@group(2) @binding(2) var curves: texture_2d<i32>;
+@group(2) @binding(3) var bands: texture_2d<u32>;
+
+const EVEN_ODD = 16384u;
+
+fn place_of(texel: u32) -> vec2<i32> { return vec2<i32>(i32(texel & 4095u), i32(texel >> 12u)); }
+
+// Which of the two places where a curve crosses the line through the pixel count: bit 0 the first, bit 8 the second. The signs of the three points decide it, so that a curve that only touches the
+// line, or ends on it, is never counted once too often.
+fn root_code(y1: i32, y2: i32, y3: i32) -> u32 {
+    let shift = select(0u, 1u, y1 < 0) | select(0u, 2u, y2 < 0) | select(0u, 4u, y3 < 0);
+    return (11892u >> shift) & 257u;
+}
+// The same for numbers that are not whole.
+fn root_code_of(y1: f32, y2: f32, y3: f32) -> u32 { return root_code(i32(select(1.0, -1.0, y1 < 0.0)), i32(select(1.0, -1.0, y2 < 0.0)), i32(select(1.0, -1.0, y3 < 0.0))); }
+
+// Where a curve crosses the line on which `v` is 0, as the other coordinate u. a and b come from whole numbers, and none of the two sums loses what is small.
+fn crossings(u1: f32, v1: f32, au: f32, av: f32, bu: f32, bv: f32) -> vec2<f32> {
+    let d = sqrt(max(bv * bv - av * v1, 0.0));
+    let q = bv + select(-d, d, bv >= 0.0);
+    let near = v1 / q;
+    let far = q / av;
+    let t1 = select(far, near, bv >= 0.0);
+    let t2 = select(near, far, bv >= 0.0);
+    return vec2<f32>((au * t1 - 2.0 * bu) * t1 + u1, (au * t2 - 2.0 * bu) * t2 + u1);
+}
+
+@fragment
+fn main(in: Placed) -> @location(0) vec4<f32> {
+    let r = records.list[in.record];
+    let p = local(in);
+    // Pixels for each unit of the outline, along its two directions
+    let step_x = 1.0 / max(abs(in.back.x) + abs(in.back.z), 0.0000001);
+    let step_y = 1.0 / max(abs(in.back.y) + abs(in.back.w), 0.0000001);
+    let upright = max(r.bands & 65535u, 1u);
+    let lying = max(r.bands >> 16u, 1u);
+    let box = vec4<f32>(r.box);
+    let i = vec2<u32>(clamp(floor((p - box.xy) / max(box.zw - box.xy, vec2<f32>(1.0)) * vec2<f32>(vec2<u32>(upright, lying))), vec2<f32>(0.0), vec2<f32>(vec2<u32>(upright - 1u, lying - 1u))));
+
+    // How often one leaves the outline to the right of the pixel, and how much of that to believe: less, the farther all edges are from it
+    var across = 0.0;
+    var sure_across = 0.0;
+    let row = textureLoad(bands, place_of(r.bands_at + i.y), 0).xy;
+    @max_trips(1024) for (var k = 0u; k < row.x; k++) {
+        let at = r.curves_at + textureLoad(bands, place_of(r.bands_at + row.y + k), 0).x;
+        let w = textureLoad(curves, place_of(at), 0);
+        let w3 = textureLoad(curves, place_of(at + 1u), 0).xy;
+        let q1 = vec2<f32>(w.xy) - p;
+        let q2 = vec2<f32>(w.zw) - p;
+        let q3 = vec2<f32>(w3) - p;
+        if max(q1.x, max(q2.x, q3.x)) * step_x < -0.5 { break; }
+        let code = root_code_of(q1.y, q2.y, q3.y);
+        if code != 0u {
+            let a = vec2<f32>(w.xy - w.zw - w.zw + w3);
+            let b = vec2<f32>(w.xy - w.zw);
+            let x = crossings(q1.x, q1.y, a.x, a.y, b.x, b.y) * step_x;
+            if (code & 1u) != 0u {
+                across += saturate(x.x + 0.5);
+                sure_across = max(sure_across, saturate(1.0 - abs(x.x) * 2.0));
+            }
+            if code > 1u {
+                across -= saturate(x.y + 0.5);
+                sure_across = max(sure_across, saturate(1.0 - abs(x.y) * 2.0));
+            }
+        }
+    }
+    // The same downwards
+    var along = 0.0;
+    var sure_along = 0.0;
+    let column = textureLoad(bands, place_of(r.bands_at + lying + i.x), 0).xy;
+    @max_trips(1024) for (var k = 0u; k < column.x; k++) {
+        let at = r.curves_at + textureLoad(bands, place_of(r.bands_at + column.y + k), 0).x;
+        let w = textureLoad(curves, place_of(at), 0);
+        let w3 = textureLoad(curves, place_of(at + 1u), 0).xy;
+        let q1 = vec2<f32>(w.xy) - p;
+        let q2 = vec2<f32>(w.zw) - p;
+        let q3 = vec2<f32>(w3) - p;
+        if max(q1.y, max(q2.y, q3.y)) * step_y < -0.5 { break; }
+        let code = root_code_of(q1.x, q2.x, q3.x);
+        if code != 0u {
+            let a = vec2<f32>(w.xy - w.zw - w.zw + w3);
+            let b = vec2<f32>(w.xy - w.zw);
+            let y = crossings(q1.y, q1.x, a.y, a.x, b.y, b.x) * step_y;
+            if (code & 1u) != 0u {
+                along -= saturate(y.x + 0.5);
+                sure_along = max(sure_along, saturate(1.0 - abs(y.x) * 2.0));
+            }
+            if code > 1u {
+                along += saturate(y.y + 0.5);
+                sure_along = max(sure_along, saturate(1.0 - abs(y.y) * 2.0));
+            }
+        }
+    }
+    let both = abs(across * sure_across + along * sure_along) / max(sure_across + sure_along, 0.0000153);
+    var cover = max(both, min(abs(across), abs(along)));
+    if (r.bits & EVEN_ODD) != 0u { cover = 1.0 - abs(1.0 - fract(cover * 0.5) * 2.0); }
+    else { cover = saturate(cover); }
+
+    let ink = colour_of(r.color);
+    let linear = (draw.flags & LINEAR) != 0u;
+    let a = ink.a * cover * clip_cover(pixel(in.position)) * in.opacity;
+    return vec4<f32>(select(ink.rgb, light_of(ink.rgb), linear) * a, a);
+}

@@ -1,0 +1,53 @@
+mod:blur_plan;
+
+// The blur of what is behind a layer, in numbers. From a sigma of 4 pixels on it is done with a picture that is 4 times smaller in both directions, and from 48 pixels on with one that is 16 times
+// smaller, whose pixels are called cells here. A cell is made of 10 x 10 pixels, so that fine lines leave no pattern, and a pixel of 3 x 3 cells again. In between there is a Gaussian curve, first
+// in one direction and then in the other. Cells always lie on the same pixels of the target, so that a part that is drawn again is the same as if everything were. Beyond an edge of the target there
+// is the mirror image of what is in it. npkrender-fb does the same with three boxes instead of the curve.
+use "../contracts/gpu_types.npk".*;
+
+pub fixed int64:MOST_TAPS = 48i64;              // to each side
+
+#[derive(Copy)]
+pub struct:BlurPlan = {
+    int64:cell;                 // pixels of a side of it: 1, 4 or 16
+    int64:taps;                 // to each side that the curve goes
+    int64:variance;             // of the curve in cells, with 12 fractional bits
+    int64:reach;                // how many pixels away from a change the blur changes
+};
+
+// The smallest whole number whose square isn't less than v.
+func:root_up = int64(int64:v) never fails {
+    int64:lo = 0i64;
+    int64:hi = 65536i64;
+    while (hi - lo > 1i64) decreases (hi - lo) {
+        int64:m = (lo + hi) >> 1i64;
+        if (m * m >= v) { hi = m; } else { lo = m; }
+    }
+    pass (is (v <= 0i64) : 0i64 : hi);
+};
+
+// For a sigma in pixels, with 6 fractional bits. Making the picture smaller and larger again blurs it, too: that is 15/64 of a cell's square each time, and 1/4 for the way back.
+pub func:blur_plan = BlurPlan(int64:sigma) never fails {
+    int64:s = is (sigma < 0i64) : 0i64 : (is (sigma > 16384i64) : 16384i64 : sigma);
+    int64:square = s * s;                       // 12 fractional bits
+    int64:cell = is (s < 256i64) : 1i64 : (is (s < 3072i64) : 4i64 : 16i64);
+    int64:v = is (cell == 1i64) : square : (is (cell == 4i64) : (square >> 4i64) - 1984i64 : (square >> 8i64) - 2044i64);
+    if (v < 0i64) { v = 0i64; }
+    // Three sigmas, and at most as many taps as the shader has
+    int64:taps = ((raw root_up(9i64 * v)) + 63i64) >> 6i64;
+    if (taps > MOST_TAPS) { taps = MOST_TAPS; }
+    int64:reach = is (cell == 1i64) : taps : (is (cell == 4i64) : (4i64 * taps) + 16i64 : (16i64 * taps) + 80i64);
+    pass BlurPlan{ cell: cell, taps: taps, variance: v, reach: reach };
+};
+
+pub func:grown_pixels = RectPx(RectPx:r, int64:n) pure never fails { pass (is (raw pixels_are_empty(r)) : NO_PIXELS : RectPx{ x0: r.x0 - n, y0: r.y0 - n, x1: r.x1 + n, y1: r.y1 + n }); };
+
+func:down = int64(int64:v, int64:n) pure never fails { pass (is (v >= 0i64) : v / n : 0i64 - ((n - 1i64 - v) / n)); };
+// The cells of `cell` pixels that these pixels are made of again: the nearest three in each direction.
+pub func:cells_for = RectPx(RectPx:r, int64:cell) pure never fails {
+    if (cell <= 1i64) { pass r; }
+    pass RectPx{ x0: (raw down(r.x0, cell)) - 1i64, y0: (raw down(r.y0, cell)) - 1i64, x1: (raw down(r.x1 - 1i64, cell)) + 2i64, y1: (raw down(r.y1 - 1i64, cell)) + 2i64 };
+};
+// What four times as many are needed for these: 3 before the first and 3 behind the last.
+pub func:sources_of = RectPx(RectPx:r) pure never fails { pass RectPx{ x0: (4i64 * r.x0) - 3i64, y0: (4i64 * r.y0) - 3i64, x1: (4i64 * r.x1) + 3i64, y1: (4i64 * r.y1) + 3i64 }; };

@@ -1,0 +1,47 @@
+// What an area is filled with: one colour, or a gradient whose colours are a row of 1,024 texels.
+import base::{colour_of};
+
+struct Matrix { xx: f32, xy: f32, yx: f32, yy: f32, dx: f32, dy: f32, };
+
+// Where a point is in the gradient. The second number is 0 where no circle goes through it.
+fn circles(p: vec2<f32>, fx: f32, fr: f32) -> vec2<f32> {
+    if fx == 0.0 && fr == 0.0 { return vec2<f32>(length(p), 1.0); }
+    let a = fx * fx - (1.0 - fr) * (1.0 - fr);
+    let b = fr * (1.0 - fr) - (p.x - fx) * fx;
+    let c = (p.x - fx) * (p.x - fx) + p.y * p.y - fr * fr;
+    if abs(a) < 0.000001 {
+        if b == 0.0 { return vec2<f32>(0.0); }
+        let t = c / (2.0 * b);
+        return vec2<f32>(t, step(0.0, fr + t * (1.0 - fr)));
+    }
+    let inner = b * b - a * c;
+    if inner < 0.0 { return vec2<f32>(0.0); }
+    let root = sqrt(inner);
+    let one = (b + root) / a;
+    let two = (b - root) / a;
+    let far = max(one, two);
+    let near = min(one, two);
+    if fr + far * (1.0 - fr) >= 0.0 { return vec2<f32>(far, 1.0); }
+    return vec2<f32>(near, step(0.0, fr + near * (1.0 - fr)));
+}
+
+fn painted(ramps: vec4<f32>, bits: u32, color: u32) -> vec4<f32> { return select(ramps, colour_of(color), vec4<bool>(((bits >> 10u) & 3u) == 0u)); }
+
+// Which texel of the ramp a point gets, or -1 for none.
+fn ramp_texel(p: vec2<f32>, bits: u32, m: Matrix, focal: vec2<f32>) -> i32 {
+    let q = vec2<f32>(m.xx * p.x + m.yx * p.y + m.dx, m.xy * p.x + m.yy * p.y + m.dy);
+    let kind = (bits >> 10u) & 3u;
+    let extend = (bits >> 12u) & 3u;
+    var t = q.x;
+    if kind == 2u {
+        let found = circles(q, focal.x, focal.y);
+        if found.y == 0.0 { return -1; }
+        t = found.x;
+    } else if kind == 3u {
+        t = fract(atan2(q.y, q.x) / 6.283185307179586);
+    }
+    if extend == 0u { t = saturate(t); }
+    else if extend == 1u { t = fract(t); }
+    else { t = 1.0 - abs(2.0 * fract(t * 0.5) - 1.0); }
+    return i32(min(floor(t * 1024.0), 1023.0));
+}

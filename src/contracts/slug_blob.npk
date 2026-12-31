@@ -1,0 +1,26 @@
+mod:slug_blob;
+
+// How the outline of a glyph lies in two pages, for shaders that draw it from its curves (Eric Lengyel, "GPU-Centered Font Rendering Directly from Glyph Outlines", JCGT 6(2), 2017).
+//
+// Everything is a quadratic Bezier curve; a line is one whose second point is one of its ends. Points are whole numbers of 16 bits in units of the outline's own, with y in any direction. In the page
+// of curves (SlugCurveRgba16i) a texel has two points: x, y, x, y. A curve is the three points that begin with a texel, so that the third one is the first of the next texel. Curves of a contour share
+// their ends: n curves in a row need n + 1 texels. Texels are counted from the left to the right and from the top to the bottom of the page, rows of SLUG_ROW_TEXELS.
+//
+// The box of the outline is cut into `bands_x` upright and `bands_y` lying bands of the same size. In the page of bands (SlugBandRg16u) the outline begins with one texel for each lying band, from
+// the smallest y on, and then one for each upright band, from the smallest x on: how many curves there are in the band, and where their list begins, counted from the first of these texels. A texel of
+// a list says which curve it is, counted in texels from `curves_at`; its second number is 0. A lying band has all curves that reach into it, but for lines that go straight from left to right, with
+// those first that reach farthest to the right; an upright band those but for straight upright lines, with those first that reach the largest y. Such a list belongs to one outline alone, or to more
+// than one band of it.
+pub fixed int64:SLUG_ROW_TEXELS = 4096i64;
+pub fixed int64:SLUG_MOST_BANDS = 64i64;        // in each direction
+pub fixed int64:SLUG_MOST_CURVES = 1024i64;     // in one band. What a band has beyond that is not drawn
+
+// Which of the two places where a curve crosses a line count: bit 0 the first one, which goes in, and bit 8 the second one, which goes out. y1 to y3 are the points of the curve, seen from the line.
+// slug_fragment.npksl has the same formula.
+pub func:slug_calc_root_code = uint32(int64:y1, int64:y2, int64:y3) pure never fails {
+    uint32:b1 = is (y1 < 0i64) : 1u32 : 0u32;
+    uint32:b2 = is (y2 < 0i64) : 2u32 : 0u32;
+    uint32:b3 = is (y3 < 0i64) : 4u32 : 0u32;
+    uint32:shift = b1 | b2 | b3;
+    pass ((11892u32 >> shift) & 257u32); // 0x2E74 = 11892, 0x0101 = 257
+};

@@ -1,0 +1,142 @@
+mod:gpu_renderer;
+
+// The renderer. Import this file alone. A frame is: gpu_begin_frame, a description, gpu_render_frame. All calls of one renderer come from one task.
+pub use "../contracts/gpu_types.npk".*;
+pub use "../contracts/gpu_records.npk".*;
+pub use "../contracts/slug_blob.npk".*;
+pub use "../plan/frame_validate.npk".{GpuRefusal, GpuVerdict, refusal_text};
+// No call here fails with one of these, but the compiler wants every program's failsafe to name what it finds below
+pub use "../../../npkvulkan/src/api/npkvulkan_api.npk".{EVkUnsupported, EVkDeviceLost, EVkOutOfMemory, EVkFailed, EVkContextLost, EVkBadUse, EVkBadPipeline, EDriverSpawn, EDriverFault, EDriverDeadline,
+                                                        EDriverProtocol, EDriverError, EBridgePoisoned, ERingFull, EShmCreate, EShmSeal, EShmMap};
+use "../device/gpu_device.npk".*;
+use "../plan/frame_plan.npk".*;
+use "../vulkan/vulkan_device.npk".*;
+
+pub struct:GpuRenderer = {
+    VulkanDevice:device;
+    GpuLimits:limits;
+    GpuQuality:quality;
+    FramePlan:plan;                         // of the last frame. Its lists are used again
+    sealed GpuVerdict:refusal;              // why the last description was refused
+    GpuTargetFrame:frame;                   // that has begun, if its outcome is Ready
+};
+
+// --- The beginning and the end
+
+// Starts the driver, which finds a device: this takes some tens of milliseconds. EGpuUnsupported when there is none that is good enough. Afterwards gpu_init_step has to be called until it says `ready`.
+pub async func:gpu_init_begin = GpuRenderer(GpuInitDesc->:desc) {
+    VulkanDevice:d = relay (await open_vulkan(desc));
+    pass GpuRenderer{ device: move(d), limits: desc.limits, quality: GpuQuality.Full, plan: raw frame_plan(), refusal: GpuVerdict{ why: GpuRefusal.None, index: 0i64 },
+                      frame: GpuTargetFrame{ outcome: GpuOutcome.Skipped, age: 0i64, width: 0i64, height: 0i64 } };
+};
+// One bounded piece of what is left to do: a pipeline takes milliseconds when the device has compiled it before (GpuInitDesc.cache_dir), and up to some hundred when not.
+pub async func:gpu_init_step = GpuProgress(GpuRenderer->:r) { pass (relay (await r.device.next_step())); };
+// All at once, for those who can wait.
+pub async func:gpu_init = GpuRenderer(GpuInitDesc->:desc) {
+    GpuRenderer:r = relay (await gpu_init_begin(desc));
+    bool:ready = false;
+    while (!ready) unbounded {
+        Result<GpuProgress>:p = await gpu_init_step(@r);
+        if (p.is_error) { Error:why = p.err; Result<NIL>:e = await gpu_shutdown(@r); if (e.is_error) { } fail why; }
+        GpuProgress:n = p ?! EGpuLost;
+        ready = n.ready;
+    }
+    pass (move(r));
+};
+// Ends the driver, whatever state it is in. Every number of this renderer means nothing after it. Targets for windows have to go before their windows; this lets go of them, too.
+pub async func:gpu_shutdown = NIL(GpuRenderer->:r) { relay (await r.device.leave()); pass NIL; };
+
+pub func:gpu_caps = GpuCaps(GpuRenderer->:r) never fails { pass (raw r.device.caps()); };
+pub func:gpu_set_quality = NIL(GpuRenderer->:r, GpuQuality:q) never fails { r.quality = q; pass NIL; };
+pub async func:gpu_counters = GpuCounters(GpuRenderer->:r) { pass (relay (await r.device.counters())); };
+
+// --- A device that is lost. Every call fails EGpuLost then, without asking it
+
+pub func:gpu_is_lost = bool(GpuRenderer->:r) never fails { pass (raw r.device.is_lost()); };
+pub func:gpu_fault = GpuFaultKind(GpuRenderer->:r) never fails { pass (raw r.device.fault()); };
+// For a log: some lines at most.
+pub func:gpu_fault_text = string(GpuRenderer->:r) never fails { pass (raw r.device.fault_words()); };
+// For GpuInitDesc.restart_seed of the renderer that comes after this one.
+pub func:gpu_next_seed = int64(GpuRenderer->:r) never fails { pass (raw r.device.next_seed()); };
+// The process that the driver runs in, or 0.
+pub func:gpu_driver_pid = int64(GpuRenderer->:r) never fails { pass (raw r.device.driver_process()); };
+
+// --- Pages. New ones have nothing in them; what is written is there for the next frame that is drawn, also when one has begun
+
+pub async func:gpu_page_create = GpuPageId(GpuRenderer->:r, GpuPageFormat:format, int64:width, int64:height) { pass (relay (await r.device.new_page(format, width, height))); };
+// Rows of texels, `stride` bytes apart. EGpuRefused when they are not all inside of the page, or when a colour of a Bgra8Premul page is larger than its alpha.
+pub async func:gpu_page_write_rect = NIL(GpuRenderer->:r, GpuPageId:page, int64:x, int64:y, int64:width, int64:height, fixed uint8[]:bytes, int64:stride) {
+    relay (await r.device.fill_page(page, x, y, width, height, bytes, stride));
+    pass NIL;
+};
+// All of plane 1 (brightness) or plane 2 (colours, two for each pixel of half the size) of a page for video.
+pub async func:gpu_page_write_plane = NIL(GpuRenderer->:r, GpuPageId:page, int64:plane, fixed uint8[]:bytes, int64:stride) {
+    relay (await r.device.fill_plane(page, plane, bytes, stride));
+    pass NIL;
+};
+// The next description can't have it any more. False when it isn't there.
+pub func:gpu_page_destroy = bool(GpuRenderer->:r, GpuPageId:page) never fails { pass (raw r.device.drop_page(page)); };
+
+// --- External images: a video, or whatever else changes behind a description that stays the same. NO_PAGE shows nothing
+
+pub func:gpu_external_create = GpuExternalId(GpuRenderer->:r) { pass (relay r.device.new_external()); };
+pub func:gpu_external_set_frame = bool(GpuRenderer->:r, GpuExternalId:id, GpuPageId:page, GpuVideoColor:color) never fails { pass (raw r.device.show_external(id, page, color)); };
+pub func:gpu_external_destroy = bool(GpuRenderer->:r, GpuExternalId:id) never fails { pass (raw r.device.drop_external(id)); };
+
+// --- Shaders of widgets: SPIR-V that npkshader has made of a `@gui_fragment`, and how many bytes its parameters have. Not while a frame is open: this compiles
+
+pub async func:gpu_custom_pipeline_create = GpuCustomId(GpuRenderer->:r, fixed uint32[]:shader, int64:params_bytes) { pass (relay (await r.device.new_custom(shader, params_bytes))); };
+// Another shader under the same number. The one before is there until this one is.
+pub async func:gpu_custom_pipeline_replace = NIL(GpuRenderer->:r, GpuCustomId:id, fixed uint32[]:shader, int64:params_bytes) { relay (await r.device.other_custom(id, shader, params_bytes)); pass NIL; };
+pub func:gpu_custom_pipeline_destroy = bool(GpuRenderer->:r, GpuCustomId:id) never fails { pass (raw r.device.drop_custom(id)); };
+
+// --- Targets
+
+// A window of the X server that the driver was told of (DISPLAY). `newest`: a frame that is late is left out for the next one, instead of waiting for the screen.
+pub async func:gpu_target_window = GpuTargetId(GpuRenderer->:r, int64:window, int64:width, int64:height, bool:newest) { pass (relay (await r.device.new_window(window, width, height, newest))); };
+// Up to four images that the host shows: buffers of a wl_surface, or of a screen.
+pub async func:gpu_target_dmabuf = GpuTargetId(GpuRenderer->:r, GpuDmaBufConstraints->:takes, int64:width, int64:height) { pass (relay (await r.device.new_shared(takes, width, height))); };
+pub async func:gpu_target_headless = GpuTargetId(GpuRenderer->:r, int64:width, int64:height) { pass (relay (await r.device.new_memory(width, height))); };
+pub func:gpu_target_resize = NIL(GpuRenderer->:r, GpuTargetId:t, int64:width, int64:height) { relay r.device.other_size(t, width, height); pass NIL; };
+// When this returns, the device has let go of the window, which can be destroyed then.
+pub async func:gpu_target_destroy = NIL(GpuRenderer->:r, GpuTargetId:t) {
+    relay (await r.device.drop_target(t));
+    pass NIL;
+};
+// The file and the layout of an image of a pool, to make the host's buffer of once: those of GpuFrameResult.image.
+pub func:gpu_target_image = GpuDmaBufImage(GpuRenderer->:r, GpuTargetId:t, int64:image) { pass (relay r.device.shared_image(t, image)); };
+// The host has given it to its window system; and that doesn't need it any more.
+pub func:gpu_target_submitted = NIL(GpuRenderer->:r, GpuTargetId:t, int64:image) { relay r.device.is_shown(t, image); pass NIL; };
+pub func:gpu_target_released = NIL(GpuRenderer->:r, GpuTargetId:t, int64:image) { relay r.device.is_free(t, image); pass NIL; };
+// Whether one can see through the window where alpha isn't 255.
+pub func:gpu_target_is_transparent = bool(GpuRenderer->:r, GpuTargetId:t) { pass (relay r.device.is_transparent(t)); };
+
+// --- Frames
+
+// An image to draw to, or why there is none now, which is no error. `age` says which of its pixels are still right.
+pub async func:gpu_begin_frame = GpuTargetFrame(GpuRenderer->:r, GpuTargetId:t) {
+    GpuTargetFrame:f = relay (await r.device.begin(t));
+    r.frame = f;
+    pass f;
+};
+// Draws what is described, and shows it. EGpuRefused when the description makes no sense: gpu_refusal says why, nothing has been drawn, and the frame is still open.
+pub async func:gpu_render_frame = GpuFrameResult(GpuRenderer->:r, GpuFrameDesc->:d) {
+    if (raw r.device.is_lost()) { fail EGpuLost; }
+    if (r.frame.outcome != GpuOutcome.Ready) { fail EGpuRefused; }
+    int64:began = mono_now();
+    r.refusal = raw r.device.verdict(d, r.limits);
+    if (r.refusal.why != GpuRefusal.None) { fail EGpuRefused; }
+    int64:checked = mono_now();
+    drop plan_frame(@r.plan, d, r.frame.width, r.frame.height, r.frame.age, r.quality);
+    int64:planned = mono_now();
+    r.frame.outcome = GpuOutcome.Skipped;
+    GpuFrameResult:f = relay (await r.device.render(d, @r.plan));
+    f.stats.check_ns = checked - began;
+    f.stats.plan_ns = planned - checked;
+    pass f;
+};
+pub func:gpu_refusal = GpuVerdict(GpuRenderer->:r) never fails { pass r.refusal; };
+// There is nothing to draw after all.
+pub func:gpu_cancel_frame = NIL(GpuRenderer->:r) never fails { drop r.device.cancel(); r.frame.outcome = GpuOutcome.Skipped; pass NIL; };
+// The pixels of the last frame of a window or of memory, four bytes each, blue first. Not of images that a host shows, which has them already. This waits for the GPU.
+pub async func:gpu_readback = NIL(GpuRenderer->:r, GpuTargetId:t, uint8[]:out) { relay (await r.device.read_back(t, out)); pass NIL; };

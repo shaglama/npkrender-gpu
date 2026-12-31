@@ -1,0 +1,15 @@
+import base::{draw, pixel, clip_cover, slots};
+import path_record::{records, path_cover, in_two};
+
+// The same with the coverage of the path `how`. Its slot may only move it.
+@fragment
+fn main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+    let p = pixel(position);
+    let r = records.list[draw.how];
+    let s = slots.list[r.bits & 1023u];
+    var kept = 0.0;
+    if p.x > draw.b.x && p.y > draw.b.y && p.x < draw.b.z && p.y < draw.b.w {
+        kept = path_cover(p - vec2<f32>(s.dx, s.dy) - vec2<f32>(r.at), in_two(r.texel), in_two(r.size), s.whole != 0u) * s.opacity * clip_cover(p);
+    }
+    return vec4<f32>(0.0, 0.0, 0.0, 1.0 - kept);
+}
