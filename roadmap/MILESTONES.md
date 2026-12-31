@@ -16,7 +16,7 @@ the test that is named; `tests/check_npkrender_gpu_plan.py` compares the list of
 | `AT-GPU-10` to `AT-GPU-12`, `AT-GPU-18` | 1,200 random frames, 49 million pixels: 95 % are what the model says, 99.99 % within 1 of 255, all within 4; one pixel is where a curve only touches. A clip and a mask of the same shape are within 1. Not a word from the validation layer | `wp22_pictures.py`, `wp16_widgets.py` |
 | `AT-GPU-13` | 13 sigmas from 0.5 to 256 pixels: at least 45 dB, and within 6 of 255, of a true Gaussian curve | `wp16_widgets.py` |
 | `AT-GPU-14` | 65 frames in windows are what the X server has; a window that goes first costs only its target | `wp23_loss.py` |
-| `AT-GPU-15` | 120 frames that draw only a part, with images up to 3 frames old and through two changes of size, are byte for byte the full ones | `wp15_pages.py` |
+| `AT-GPU-15` | 120 frames that draw only a part, with images up to 3 frames old and through two changes of size, are byte for byte the full ones. GitHub's machines have no `/dev/udmabuf`, so the half with a pool of images only runs elsewhere | `wp15_pages.py` |
 | `AT-GPU-16` | 48 kinds of video within 3 of 255 of ITU's formulas. The relay for decoding is open: it comes with `npkvideo` | `wp16_widgets.py` |
 | `AT-GPU-17` | 14 losses: each is `EGpuLost` with its reason, asks the driver nothing more, leaves no file, and the next renderer draws the same bytes | `wp23_loss.py` |
 | `AT-GPU-19` | Only `src/vulkan` imports `npkvulkan`, but for the names of its errors | `check_npkrender_gpu_plan.py` |

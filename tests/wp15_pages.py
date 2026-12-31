@@ -225,4 +225,8 @@ def partial(how: str) -> str:
     return f"{how}: {drawn / 60:.0%} of the pixels, which are up to {max(ages)} frames old"
 
 
-print("60 frames that draw only a part are what drawing everything gives:", "; ".join(suite.spread(partial, ["memory", "pool"], 2)))
+s = Script()
+s.caps()
+[can] = answers_of(s)
+ways = ["memory", "pool"] if can["can_export_dmabuf"] else ["memory"]
+print("60 frames that draw only a part are what drawing everything gives:", "; ".join(suite.spread(partial, ways, 2)), "" if len(ways) == 2 else "; SKIPPED: images for others, which this device can't make (no /dev/udmabuf)")
